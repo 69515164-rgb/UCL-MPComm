@@ -3,7 +3,8 @@
 
 Native shapes, so the deck can be edited in PowerPoint.
 Force 2025-12-18 is the veRoCE launch. OCP China Day 2026-07-09 is Gao Xiaojun's
-megawatt rack talk. Neither event publishes a DCI router topology.
+megawatt rack talk. Force discloses a transport for lossy/long-distance fabrics,
+but neither event publishes the DCI routing topology.
 """
 
 from __future__ import annotations
@@ -378,8 +379,8 @@ def slide_dcn(prs):
 def slide_dci(prs):
     slide = new_slide(
         prs,
-        "字节跳动  ·  两段距离：机柜之间，和机房之间",
-        "铜先到顶，数公里靠有损重传，没有 DCI 路由器清单",
+        "字节跳动广域  ·  Force 2025 veRoCE 协议 + 2026 官方长距说明",
+        "公开了长距传输层：端侧 veRoCE 穿透有损 IP；路由与光层未披露",
     )
     x0, y0, cw, ch, xs = cols()
 
@@ -391,14 +392,26 @@ def slide_dci(prs):
         y0 + 0.42,
         cw - 0.24,
         0.40,
-        "两段距离，两套办法。不要合成一张骨干网。",
+        "不是为了“把一个训练 Job 随意拉到异地”。",
         13,
         INK,
         True,
     )
     blocks = [
-        (TEAL, TEAL_SOFT, "机柜这一段", "200G 铜大约只够两个标准柜。\n再大用 NPO：8 个计算柜加 2 个网络柜，1024 XPU，单层互连。\n这是米级，解决铜的长度。"),
-        (NAVY, SOFT, "机房和跨 DC", "部分跨机房链路到数公里，PFC 用不上。\n材料把跨数据中心算力互联写成需求，长距仍要高速、低时延。\n长 RTT 上，超时重传和整段回退会把带宽打没。"),
+        (
+            TEAL,
+            TEAL_SOFT,
+            "供给和故障域",
+            "单 DC 的电力、机架、GPU 供给有上限；跨机房才能继续扩容。\n"
+            "跨 DC 还能做资源池化、弹性与容灾，但公开材料没有说“跨城同步训练”。",
+        ),
+        (
+            NAVY,
+            SOFT,
+            "为什么必须改传输",
+            "跨机房链路可到数公里，不能把 PFC 无损域一路拉长。\n"
+            "长 RTT + 丢包 + 路径时差下，RoCEv2 的 Go-Back-N 会放大重传，ECMP 单路径也会浪费带宽。",
+        ),
     ]
     for i, (fg, bg, title, body) in enumerate(blocks):
         yy = y0 + 0.96 + i * 2.45
@@ -414,7 +427,7 @@ def slide_dci(prs):
         y0 + 0.42,
         cw - 0.24,
         0.36,
-        "数公里这一段，公开设计是 veRoCE，不是新的路由层。",
+        "端点改协议；中间仍是可 ECMP 的 IP / 以太网络。",
         12,
         INK,
         True,
@@ -425,16 +438,16 @@ def slide_dci(prs):
         y0 + 0.86,
         cw - 0.24,
         0.44,
-        ["GPU", "有损以太", "数公里", "GPU"],
+        ["GPU / RNIC", "ECMP / 喷洒", "有损长距 IP", "RNIC / GPU"],
         NAVY,
         WHITE,
         size=11,
     )
     steps = [
-        ("喷洒", "一条连接拆到多条路径。可以改源端熵，也可以交换机喷洒。"),
-        ("只补洞", "128 bit 位图指出缺哪个 PSN。不做 Go-Back-N。"),
-        ("剪包", "交换机丢载荷、留包头。接收端立刻 NAK，不等往返超时。"),
-        ("踢慢路径", "按序列号找出慢路径。拥塞和可靠传输分开算。"),
+        ("多路径 + DDP", "源端改 UDP 源端口走 ECMP，或交换机逐包喷洒；POETH 按偏移直写，乱序不用先重排。"),
+        ("PSN / MSN + SACK", "包级与消息级分开；128 bit 位图只补丢洞。实际接收位图可更大，128 bit 不是窗口上限。"),
+        ("RTT + 路径级 CC", "四时间戳探测每条路径；源端可分路径限速和剔除慢路径。交换机喷洒时只能做连接级 CC。"),
+        ("可选 Packet Trimming", "拥塞点裁 payload、留包头，接收端立刻 Drop NAK。必须端点与交换机共同支持，不是任意 WAN 都能用。"),
     ]
     for i, (title, desc) in enumerate(steps):
         yy = y0 + 1.44 + i * 0.92
@@ -447,18 +460,33 @@ def slide_dci(prs):
         y0 + 5.18,
         cw - 0.24,
         0.85,
-        "剪包是长距上最有用的一点：恢复时间不再跟 RTT 超时绑在一起。",
+        "本质：用选择性恢复和端侧多路径，避免长 RTT 下“等超时 + 整窗回退”。传播时延不会消失。",
         12,
         INK,
         True,
     )
 
     column(slide, xs[2], y0, cw, ch)
-    banner(slide, xs[2], y0, cw, "3    设备", CORAL)
+    banner(slide, xs[2], y0, cw, "3    设备与公开边界", CORAL)
     cards = [
-        (TEAL_SOFT, TEAL, "网卡", "NVIDIA、AMD、Broadcom、云脉芯联、比特智路。\n400G、800G、1.6T 在推进。部分网卡已小规模试用。"),
-        (GOLD_SOFT, GOLD, "机柜侧", "Cable Tray、后部交换托盘、NPO 交换机、800V 电源架。\n这是园区里的设备，不是城域路由器。"),
-        (SOFT, NAVY, "没写", "DCI 路由器型号、路由芯片、端口、平面、台数、波分容量。"),
+        (
+            TEAL_SOFT,
+            TEAL,
+            "端点 / 交换机",
+            "veRoCE RNIC / DPU 做 DDP、SACK、RTT、拥塞控制。\n普通 ECMP 可承载；喷洒、剪包需要交换机额外能力。",
+        ),
+        (
+            GOLD_SOFT,
+            GOLD,
+            "兼容不是“旧卡自动支持”",
+            "用 UDP 4791 做连接协商，不匹配则回退 RoCEv2；数据走 4794。\nP0—P3 Profile 决定双方共同能力。",
+        ),
+        (
+            SOFT,
+            NAVY,
+            "Force 没披露",
+            "DCI 路由器 / 芯片 / 端口、IGP/BGP/SRv6 控制面、光层容量、平面和台数。\n不能据此复原一张字节 DCI 拓扑。",
+        ),
     ]
     for i, (bg, fg, title, body) in enumerate(cards):
         yy = y0 + 0.46 + i * 1.28
@@ -471,7 +499,8 @@ def slide_dci(prs):
         y0 + 4.36,
         cw - 0.24,
         1.65,
-        "跨集群的现成产品是 vRDMA：挂在弹性网卡上，复用 VPC。最高 320 Gbps，时延 5 μs，每秒 5 千万条消息。PD 分离用它传 KV，TPOT 长尾相对内核 TCP 降 50%。单连接带宽约为内核 TCP 的 3 倍。\n出处是火山引擎产品文和 SIGCOMM 2025。",
+        "落地状态：2025-12 发布时为“部分网卡验证 / 小规模试用”，400G、800G、1.6T 在推进；2026 官方称多个业务已实测、规模化部署推进中。\n"
+        "vRDMA 的 320 Gbps、5 μs 是 VPC 产品指标，不是跨 DC 长距指标；PD 分离 KV 的 TPOT 长尾 −50% 也不能反推 DCI 台数。",
         12,
         MUTED,
     )
@@ -481,7 +510,7 @@ def slide_dci(prs):
         7.14,
         12.9,
         0.28,
-        "口径：veRoCE 发布文与协议说明（UDP 4794、SACK 位图、packet trimming）；火山引擎数公里跨机房说明；OCP 2026 高晓军机柜演讲。vRDMA 与 BCC 2.0 单独标注，不并进专网台数。",
+        "口径：Force 2025-12-18《ByteDance veRoCE Transport Protocol》给出协议；“数公里 / 跨数据中心”来自 2026 IANA 端口后续官方说明。IANA 分配端口不等于 IETF / IBTA 标准，也不证明异厂商已量产互通。",
         9,
         MUTED,
         anchor=MSO_ANCHOR.MIDDLE,

@@ -124,7 +124,7 @@ def label(slide, x, y, w, value, fill=TEAL, fg=WHITE, size=11):
     return s
 
 
-def new_slide(prs, page, title_value, kicker, total=7):
+def new_slide(prs, page, title_value, kicker, total=8):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     slide.background.fill.solid()
     slide.background.fill.fore_color.rgb = rgb(BG)
@@ -617,7 +617,7 @@ def slide_5(prs):
 
 
 def slide_6(prs):
-    slide = new_slide(prs, 7, "Goodput换算到MFU：40万卡约可回收1个MFU点", "最终答案  ·  健康迭代MFU 41%，当前Goodput 85%")
+    slide = new_slide(prs, 8, "Goodput换算到MFU：40万卡约可回收1个MFU点", "最终答案  ·  健康迭代MFU 41%，当前Goodput 85%")
 
     rect(slide, 0.38, 1.03, 12.56, 0.76, NAVY, radius=0.04)
     text(
@@ -691,6 +691,91 @@ def slide_6(prs):
     )
 
 
+def slide_rollback_cost(prs):
+    slide = new_slide(
+        prs,
+        7,
+        "从完整任务倒推：网络触发回滚的代价上界",
+        "ByteRobust实测锚点  ·  回滚次数 + 总训练时间 + 总事件数 + ETTR",
+    )
+    table(
+        slide,
+        0.38,
+        1.03,
+        [2.10, 1.72, 1.72, 1.72, 2.44, 2.86],
+        [0.48, 0.76, 0.76],
+        [
+            ["完整任务", "训练时间", "总事件", "基础设施重启", "网络触发重启\n23.3%–32.3%", "ETTR / checkpoint"],
+            ["Dense 70B+", "90天", "175次", "143次", "约33–46次", "ETTR最高97%\n每step备份 <0.9%"],
+            ["MoE 200B+", "30天", "125次", "80次", "约19–26次", "ETTR最高97%\n每step跨组备份"],
+        ],
+        ["head", "key", "key"],
+        11,
+    )
+
+    text(slide, 0.38, 3.25, 6.00, 0.27, "上界分摊方法", 14, NAVY, True)
+    rect(slide, 0.38, 3.63, 6.03, 2.24, TEAL_SOFT, radius=0.05)
+    text(
+        slide,
+        0.64,
+        3.82,
+        5.52,
+        1.85,
+        "把最多3%的非生产时间平均分给全部事件：\n"
+        "Dense：90天 × 3% / 175 = 22.2分钟 / 次\n"
+        "MoE：30天 × 3% / 125 = 10.4分钟 / 次\n\n"
+        "这是“检测 + 定位 + 拉起 + 重算”的等效GPU时间上界，\n"
+        "不是论文直接测得的checkpoint加载时间。",
+        12.5,
+        TEAL,
+        True,
+    )
+
+    text(slide, 6.68, 3.25, 6.26, 0.27, "网络免回滚：在9,600卡任务上的可回收量", 14, NAVY, True)
+    table(
+        slide,
+        6.68,
+        3.63,
+        [1.58, 1.84, 1.60, 1.60],
+        [0.43, 0.58, 0.58],
+        [
+            ["任务", "网络回滚GPU时间", "Goodput", "MFU（×41%）"],
+            ["Dense", "12.3–17.1小时", "+0.57–0.79点", "+0.23–0.32点"],
+            ["MoE", "3.2–4.5小时", "+0.45–0.62点", "+0.18–0.25点"],
+        ],
+        ["head", "key", "key"],
+        10.5,
+    )
+    rect(slide, 6.68, 5.35, 6.26, 0.76, GOLD_SOFT, radius=0.05)
+    text(
+        slide,
+        6.90,
+        5.45,
+        5.82,
+        0.53,
+        "机械线性外推：20万卡 +9.3–16.5 Goodput / +3.8–6.8 MFU点\n"
+        "40万卡 +18.6–33.0 Goodput / +7.6–13.5 MFU点",
+        11,
+        GOLD,
+        True,
+    )
+
+    rect(slide, 0.38, 6.18, 12.56, 0.69, CORAL_SOFT, radius=0.04)
+    text(
+        slide,
+        0.59,
+        6.28,
+        12.12,
+        0.48,
+        "线性上界无法与85% Goodput长期共存，说明20万/40万卡必须把全局回滚降级为约1分钟的局部恢复；可兑现中心收益仍采用第6页：20万卡 +1.12–1.56，40万卡 +2.25–3.11 Goodput点。",
+        11.2,
+        CORAL,
+        True,
+        anchor=MSO_ANCHOR.MIDDLE,
+    )
+    footer(slide, "来源：ByteRobust arXiv:2509.16293 Table 4、§8.1.3。网络比例借用FT-HSDP 23.3%–32.3%；等成本分摊是假设。")
+
+
 def build():
     prs = Presentation()
     prs.slide_width = Inches(W)
@@ -704,6 +789,7 @@ def build():
     slide_3(prs)
     slide_4(prs)
     slide_5(prs)
+    slide_rollback_cost(prs)
     slide_6(prs)
     prs.save(OUT)
     print(OUT)

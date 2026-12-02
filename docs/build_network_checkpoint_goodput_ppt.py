@@ -124,7 +124,7 @@ def label(slide, x, y, w, value, fill=TEAL, fg=WHITE, size=11):
     return s
 
 
-def new_slide(prs, page, title_value, kicker, total=6):
+def new_slide(prs, page, title_value, kicker, total=7):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     slide.background.fill.solid()
     slide.background.fill.fore_color.rgb = rgb(BG)
@@ -287,64 +287,111 @@ def slide_1(prs):
         WHITE,
         13,
     )
-    footer(slide, "结论为推算值。公开事实与代理假设在第2–4页拆开；Goodput基线85%，健康迭代MFU基线41%。")
+    footer(slide, "结论为推算值。公开事实与代理假设在第2–5页拆开；Goodput基线85%，健康迭代MFU基线41%。")
 
 
 def slide_2(prs):
-    slide = new_slide(prs, 2, "真实训练账本：有中断统计，没有“完整回滚次数”统计", "证据锚点  ·  Llama 3 405B 与 Prometheus")
-    metric(slide, 0.38, 1.05, 2.86, "Llama 3训练快照", "54天", "16,384张H100", TEAL)
-    metric(slide, 3.41, 1.05, 2.86, "全部作业中断", "466次", "47计划 + 419意外", BLUE)
-    metric(slide, 6.44, 1.05, 2.86, "集群级意外MTBI", "3.09小时", "约50,600 GPU·h / 次", GOLD)
-    metric(slide, 9.47, 1.05, 3.47, "有效训练时间", "> 90%", "论文未给单次恢复耗时", GREEN)
-
-    card(
+    slide = new_slide(prs, 2, "完整训练任务：字节与Meta公开过重启 / 回滚次数", "公开账本  ·  先区分机器重启、代码回滚与中断")
+    table(
         slide,
         0.38,
-        2.52,
-        6.04,
-        3.74,
-        "论文实际说了什么",
-        "• 同步训练中，单GPU故障“可能”要求整个作业重启。\n"
-        "• 419次意外中断均有根因分类，只有3次需要显著人工介入。\n"
-        "• Meta说明通过缩短job startup与checkpoint时间提升有效训练时间。\n"
-        "• 但没有逐次披露：是否从durable checkpoint回滚、回滚多少step、拉起持续多久。",
-        TEAL,
-        WHITE,
-        13,
+        1.04,
+        [2.02, 2.10, 1.70, 2.28, 2.30, 2.16],
+        [0.48, 0.74, 0.74, 0.74, 0.74, 0.74],
+        [
+            ["公司 / 任务", "规模与周期", "基础设施重启", "其他事件", "checkpoint口径", "完整性"],
+            ["字节 ByteRobust\nDense 70B+", "9,600 GPU\n3个月", "143次", "12次代码回滚\n20次热更新", "每step备份\n开销 <0.9%", "完整生产任务"],
+            ["字节 ByteRobust\nMoE 200B+", "9,600 GPU\n1个月", "80次", "14次代码回滚\n31次热更新", "每step备份\n跨并行组", "完整生产任务"],
+            ["字节 MegaScale", ">10,000 GPU\n数周", ">100次训练重启", ">90%自动恢复", "从最新checkpoint\n15分钟内追平", "完整生产任务\n周期未精确"],
+            ["Meta OPT-175B", "992 A100\n约2个月", "70+自动重启", "35+人工重启", "日志明确从最近\ncheckpoint恢复", "完整训练日志"],
+            ["Meta Llama 3", "16,384 H100\n54天快照", "未披露", "419次意外中断", "没有逐次说明\n是否durable回滚", "训练快照"],
+        ],
+        ["head", "key", "key", "body", "body", "warn"],
+        10.5,
     )
-    card(
-        slide,
-        6.62,
-        2.52,
-        6.32,
-        3.74,
-        "为什么仍可用于规模推算",
-        "Llama 3：约50,600 GPU·h / 次意外中断。\n"
-        "Prometheus：约47,000 GPU·h / 次；固件修复后 >54,000。\n\n"
-        "两者数量级一致，因此本报告以54,000 GPU·h / 次作为规划值；"
-        "419次只作为事件率与故障构成的实证锚点，不写成419次全局回滚。",
-        BLUE,
-        WHITE,
-        13,
-    )
-    rect(slide, 0.38, 6.43, 12.56, 0.49, GOLD_SOFT, radius=0.05)
+    rect(slide, 0.38, 5.34, 12.56, 0.68, TEAL_SOFT, radius=0.05)
     text(
         slide,
         0.58,
-        6.50,
+        5.45,
         12.1,
-        0.34,
-        "证据边界：Prometheus未公布训练全程的durable-checkpoint回滚次数；FT-HSDP的678次是32K训练中断分类，也不是完整任务回滚账本。",
-        11,
+        0.46,
+        "最直接证据：ByteRobust的两个完整任务分别发生143次和80次“机器驱逐 + 训练重启”；这比把Llama 3的419次中断全部当作checkpoint回滚更可靠。",
+        12,
+        TEAL,
+        True,
+        anchor=MSO_ANCHOR.MIDDLE,
+    )
+    rect(slide, 0.38, 6.18, 12.56, 0.67, GOLD_SOFT, radius=0.05)
+    text(
+        slide,
+        0.58,
+        6.27,
+        12.1,
+        0.48,
+        "仍不能直接倒推网络收益：这些任务没有同时披露每次重启的根因、等效GPU损失和总线/Scale-out占比，必须再引入FT-HSDP故障分类。",
+        11.5,
         GOLD,
         True,
         anchor=MSO_ANCHOR.MIDDLE,
     )
-    footer(slide, "来源：The Llama 3 Herd of Models §3.3.4；Meta Engineering, Inside Prometheus；FT-HSDP arXiv:2602.00277。")
+    footer(slide, "来源：ByteRobust arXiv:2509.16293 Table 4；MegaScale NSDI'24；OPT-175B Logbook；The Llama 3 Herd of Models。")
+
+
+def slide_google(prs):
+    slide = new_slide(prs, 3, "Google没有公布次数，但公开了整个Gemini 2.5训练的损失账本", "跨公司证据  ·  Google给时间占比，OpenAI未给定量次数")
+    metric(slide, 0.38, 1.04, 2.86, "硬件中断频率", "每小时多次", "Gemini 2.5训练规模", TEAL)
+    metric(slide, 3.41, 1.04, 2.86, "弹性重配置损失", "几十秒 / 次", "无弹性时为10分钟以上", BLUE)
+    metric(slide, 6.44, 1.04, 2.86, "执行TPU计算时间", "93.4%", "余下6.6%约各半", GREEN)
+    metric(slide, 9.47, 1.04, 3.47, "调试重放 / 回滚", "4.5% steps", "另有0.25%疑似SDC重放", CORAL)
+
+    card(
+        slide,
+        0.38,
+        2.53,
+        6.06,
+        3.52,
+        "Google Gemini 2.5：为什么有价值",
+        "• 局部故障后减少TPU slice，恢复期间约保持97%吞吐。\n"
+        "• 每次重配置只损失几十秒，支持本报告W_local≈1分钟的中心假设。\n"
+        "• 6.6%非计算时间约一半是弹性重配置，一半是弹性失败的长尾。\n"
+        "• 4.5% computed steps是模型调试干预造成的replay/rollback，不等于硬件checkpoint恢复。",
+        TEAL,
+        WHITE,
+        12.5,
+    )
+    card(
+        slide,
+        6.66,
+        2.53,
+        6.28,
+        3.52,
+        "OpenAI与其他公司：公开边界",
+        "OpenAI：确认MPI成员死亡会使作业停止，并从最近checkpoint恢复；GPT-3仅称“每几天或更频繁”故障，GPT-4只称训练异常稳定，没有官方次数。\n\n"
+        "BLOOM：每周1–2次GPU故障、每3小时checkpoint，平均损失约1.5小时，但没有完整回滚总数。\n"
+        "Anthropic、xAI：未找到完整训练任务的官方回滚账本。",
+        BLUE,
+        WHITE,
+        12.5,
+    )
+    rect(slide, 0.38, 6.31, 12.56, 0.55, NAVY, radius=0.04)
+    text(
+        slide,
+        0.58,
+        6.39,
+        12.16,
+        0.38,
+        "证据组合：字节给“发生多少次”，Google给“每次与全程损失多少”，Meta给“网络/总线故障占多少”。",
+        12,
+        WHITE,
+        True,
+        anchor=MSO_ANCHOR.MIDDLE,
+    )
+    footer(slide, "来源：Gemini 2.5 Technical Report §2.3；OpenAI Scaling Kubernetes to 7,500 nodes；BLOOM Megatron-DeepSpeed训练总结。")
 
 
 def slide_3(prs):
-    slide = new_slide(prs, 3, "“checkpoint”必须拆成两条恢复路径", "损失模型  ·  本地状态恢复 ≠ 全局持久化回滚")
+    slide = new_slide(prs, 4, "“checkpoint”必须拆成两条恢复路径", "损失模型  ·  本地状态恢复 ≠ 全局持久化回滚")
 
     label(slide, 0.38, 1.00, 2.45, "A  备卡 / 单replica恢复", TEAL)
     rect(slide, 0.38, 1.43, 6.05, 4.89, WHITE, LINE, radius=0.05)
@@ -403,7 +450,7 @@ def slide_3(prs):
 
 
 def slide_4(prs):
-    slide = new_slide(prs, 4, "网络引起状态恢复的比例：18.2%–25.2%", "故障构成  ·  总线域 + Scale-out域 + 重新调度")
+    slide = new_slide(prs, 5, "网络引起状态恢复的比例：18.2%–25.2%", "故障构成  ·  总线域 + Scale-out域 + 重新调度")
 
     # editable stacked visual
     text(slide, 0.38, 1.03, 5.6, 0.28, "FT-HSDP 32K训练中断分类（678次）", 13, NAVY, True)
@@ -492,7 +539,7 @@ def slide_4(prs):
 
 
 def slide_5(prs):
-    slide = new_slide(prs, 5, "从中断率倒推：消除网络状态恢复可提升多少 Goodput", "规模推算  ·  中心值 W_local = 1分钟")
+    slide = new_slide(prs, 6, "从中断率倒推：消除网络状态恢复可提升多少 Goodput", "规模推算  ·  中心值 W_local = 1分钟")
 
     rect(slide, 0.38, 1.02, 12.56, 0.72, NAVY, radius=0.04)
     text(
@@ -570,7 +617,7 @@ def slide_5(prs):
 
 
 def slide_6(prs):
-    slide = new_slide(prs, 6, "Goodput换算到MFU：40万卡约可回收1个MFU点", "最终答案  ·  健康迭代MFU 41%，当前Goodput 85%")
+    slide = new_slide(prs, 7, "Goodput换算到MFU：40万卡约可回收1个MFU点", "最终答案  ·  健康迭代MFU 41%，当前Goodput 85%")
 
     rect(slide, 0.38, 1.03, 12.56, 0.76, NAVY, radius=0.04)
     text(
@@ -608,7 +655,7 @@ def slide_6(prs):
         3.88,
         2.35,
         "最可信的公开事实",
-        "54天有419次意外中断；\nMeta未公布其中durable回滚次数；\nPrometheus约54,000 GPU·h / 次中断。",
+        "字节完整任务：3个月143次、\n1个月80次基础设施重启；\nGoogle局部恢复只损失几十秒。",
         TEAL,
         WHITE,
         12.5,
@@ -640,7 +687,7 @@ def slide_6(prs):
     rect(slide, 0.38, 6.72, 12.56, 0.24, TEAL, radius=0.04)
     footer(
         slide,
-        "来源：Meta Llama 3论文；Meta Inside Prometheus；Training LLMs with Fault Tolerant HSDP on 100,000 GPUs；ReCoVer arXiv:2605.11215。",
+        "来源：ByteRobust；MegaScale；Gemini 2.5；Meta Llama 3 / Inside Prometheus；FT-HSDP；ReCoVer。",
     )
 
 
@@ -653,6 +700,7 @@ def build():
     prs.core_properties.author = "Cursor"
     slide_1(prs)
     slide_2(prs)
+    slide_google(prs)
     slide_3(prs)
     slide_4(prs)
     slide_5(prs)

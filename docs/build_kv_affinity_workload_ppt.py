@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Four editable slides: KV access affinity by medium, MiniMax, other models, workload mix."""
+"""Editable slides: KV access affinity, MiniMax prefetch timing, other models, workload mix."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from pptx.util import Emu, Inches, Pt
 OUT = Path(__file__).resolve().parent / "kv-affinity-workload.pptx"
 W, H = 13.333, 7.5
 FONT = "Microsoft YaHei"
-PAGES = 4
+PAGES = 5
 
 BG = "F4F6F4"
 INK = "18201C"
@@ -252,6 +252,45 @@ def slide_workloads(prs):
     footer(slide, "OpenRouter 与 Model Season 分类不同，不能相加。消费端 ChatGPT 不在这些网关里。长文档 RAG、跨用户共享前缀无单独全网占比。")
 
 
+def slide_prefetch(prs):
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    chrome(slide, 5, "提前 1.5 层确定块号，读盘落在前一层计算里", "第 ℓ 层的 Top-k 来自第 ℓ-2 层 MoE 之前的残差，Attention 直接使用")
+
+    rect(slide, 0.28, 0.96, 8.55, 3.55, WHITE, LINE, 0.04)
+    text(slide, 0.44, 1.06, 4.2, 0.24, "时序", 13, BLACK, True)
+    labels = [(1.42, "ℓ-2"), (2.22, "ℓ-1"), (3.02, "ℓ")]
+    for y, name in labels:
+        text(slide, 0.42, y, 0.55, 0.48, name, 13, NAVY, True, anchor=MSO_ANCHOR.MIDDLE)
+
+    # ℓ-2: attention, then MoE overlapped with selection
+    rect(slide, 1.05, 1.42, 1.70, 0.48, BLUE, None, 0.08)
+    text(slide, 1.05, 1.42, 1.70, 0.48, "Attention", 11, WHITE, True, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    rect(slide, 2.85, 1.42, 2.55, 0.48, ORANGE, None, 0.08)
+    text(slide, 2.85, 1.42, 2.55, 0.48, "MoE  ∥  选出 ℓ 的块号", 11, WHITE, True, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+
+    # ℓ-1: full layer; fetch is the short bar inside the same window
+    rect(slide, 1.05, 2.22, 5.55, 0.48, "D9E4EA", None, 0.08)
+    text(slide, 1.12, 2.22, 2.3, 0.48, "整层计算  812 μs", 12, NAVY, True, anchor=MSO_ANCHOR.MIDDLE)
+    rect(slide, 1.05, 2.78, 0.94, 0.22, GREEN, None, 0.1)
+    text(slide, 2.05, 2.74, 2.4, 0.28, "SSD 读 137 μs", 11, GREEN_DARK, True, anchor=MSO_ANCHOR.MIDDLE)
+
+    # ℓ: attention starts after the window
+    rect(slide, 6.70, 3.02, 1.85, 0.48, GREEN_DARK, None, 0.08)
+    text(slide, 6.70, 3.02, 1.85, 0.48, "Attention 用 KV", 11, WHITE, True, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    text(slide, 1.05, 3.58, 7.5, 0.72, "选块窗口 = 第 ℓ-2 层的 MoE。\n取数窗口 = 第 ℓ-1 层整层。第 ℓ 层 Attention 开始前，缺页必须已经在 HBM。", 12, INK)
+
+    rect(slide, 9.00, 0.96, 4.02, 3.55, GREEN_SOFT, None, 0.04)
+    text(slide, 9.16, 1.08, 3.7, 0.24, "盖住的条件", 13, GREEN_DARK, True)
+    text(slide, 9.16, 1.40, 3.7, 2.85, "可用时间\n= MoE(ℓ-2) + 整层(ℓ-1)\n\n选块时间 ≤ MoE(ℓ-2)\n读盘时间 ≤ 整层(ℓ-1)\n\n晚到的读只会推迟 Attention，不会丢掉已选中的块。", 13, INK)
+
+    rect(slide, 0.28, 4.66, 12.74, 2.40, WHITE, LINE, 0.04)
+    text(slide, 0.46, 4.76, 8.0, 0.24, "定长计算：一批 64 个 4 KiB 页", 14, BLACK, True)
+    text(slide, 0.46, 5.10, 6.3, 1.75, "字节 = 64 × 4096 = 262144 B = 256 KiB\n远端一批完成 = 137 μs\n前一层计算 = 812 μs\n剩余 = 812 − 137 = 675 μs\n137 / 812 = 17%，读盘只占这一层的约六分之一。", 14, INK)
+    rect(slide, 7.05, 5.08, 5.7, 1.75, BLACK, None, 0.05)
+    text(slide, 7.25, 5.20, 5.3, 1.50, "同一 16 块若逐个读完，P50 是 802 μs，\n812 − 802 = 10 μs，前一层几乎被读盘占满。\n所以要盖住开销，块号必须提前确定，\n并且 64 页作为一批提交。", 14, WHITE, True, anchor=MSO_ANCHOR.MIDDLE)
+    footer(slide, "出处：MFlashKV 技术报告表 1 与第 4.2 节。137 μs 是远端 64 块一批的 P50；812 μs 是对照用的单层 Decode 时间；802 μs 是 16 块串行完成的 P50。")
+
+
 def build():
     prs = Presentation()
     prs.slide_width = Inches(W)
@@ -263,6 +302,7 @@ def build():
     slide_minimax(prs)
     slide_others(prs)
     slide_workloads(prs)
+    slide_prefetch(prs)
     prs.save(OUT)
     print(OUT)
 

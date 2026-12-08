@@ -7,7 +7,7 @@ from pathlib import Path
 
 from pptx import Presentation
 from pptx.dml.color import RGBColor
-from pptx.enum.shapes import MSO_SHAPE
+from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Emu, Inches, Pt
 
@@ -29,6 +29,7 @@ BLUE = "1F4E79"
 GOLD = "8A6A12"
 GOLD_SOFT = "FBF3D8"
 LINE = "DDD6CC"
+BLUE_SOFT = "E8F0F8"
 
 
 def rgb(value: str) -> RGBColor:
@@ -84,22 +85,36 @@ def plain(slide, x, y, w, h, fill):
     return shape
 
 
-def chip(slide, x, y, w, h, name, shape, fill, fg=WHITE):
-    rect(slide, x, y, w, h, fill, None, 0.1)
-    text(slide, x + 0.06, y + 0.04, w - 0.12, 0.24, name, 12, fg, True, PP_ALIGN.CENTER)
-    text(slide, x + 0.06, y + 0.28, w - 0.12, 0.24, shape, 11, fg, False, PP_ALIGN.CENTER)
+def node(slide, x, center_y, w, label, detail, fill=BLUE_SOFT, color=BLUE):
+    rect(slide, x, center_y - 0.29, w, 0.58, fill)
+    text(slide, x + 0.04, center_y - 0.23, w - 0.08, 0.22, label, 13, color, True, PP_ALIGN.CENTER)
+    text(slide, x + 0.04, center_y + 0.02, w - 0.08, 0.19, detail, 10.5, color, align=PP_ALIGN.CENTER)
 
 
-def op(slide, x, y, symbol):
-    text(slide, x, y, 0.36, 0.52, symbol, 18, MUTED, True, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+def segment(slide, x1, y1, x2, y2):
+    connector = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(x1), Inches(y1), Inches(x2), Inches(y2))
+    connector.line.color.rgb = rgb(MUTED)
+    connector.line.width = Pt(1.25)
 
 
-def forward_row(slide, y, left, weight, right, fills):
-    chip(slide, 0.46, y, 1.28, 0.52, left[0], left[1], fills[0])
-    op(slide, 1.76, y, "×")
-    chip(slide, 2.12, y, 2.05, 0.52, weight[0], weight[1], fills[1])
-    op(slide, 4.18, y, "=")
-    chip(slide, 4.54, y, 1.42, 0.52, right[0], right[1], fills[2])
+def arrow(slide, x1, y, x2):
+    segment(slide, x1, y, x2, y)
+    segment(slide, x2 - 0.08, y - 0.055, x2, y)
+    segment(slide, x2 - 0.08, y + 0.055, x2, y)
+
+
+def compare(slide, x, title, keep, restore, cost, accent, fill):
+    rect(slide, x, 3.04, 6.24, 1.38, fill)
+    text(slide, x + 0.17, 3.13, 5.90, 0.30, title, 17, accent, True)
+    text(slide, x + 0.17, 3.49, 5.90, 0.48, f"{keep}\n{restore}", 13)
+    text(slide, x + 0.17, 4.07, 5.90, 0.24, cost, 12, accent, True)
+
+
+def backward_card(slide, x, w, title, formulas, note, fill=BLUE_SOFT, color=BLUE):
+    rect(slide, x, 5.33, w, 1.57, fill)
+    text(slide, x + 0.14, 5.43, w - 0.28, 0.25, title, 13, color, True)
+    text(slide, x + 0.14, 5.76, w - 0.28, 0.76, formulas, 12)
+    text(slide, x + 0.14, 6.56, w - 0.28, 0.24, note, 10, MUTED)
 
 
 def build():
@@ -113,36 +128,64 @@ def build():
     slide.background.fill.fore_color.rgb = rgb(BG)
     plain(slide, 0, 0, W, 0.08, GREEN)
 
-    text(slide, 0.34, 0.14, 12.6, 0.32, "先交出答案 y，再收到修改单 dy", 26, BLACK, True)
-    text(slide, 0.36, 0.50, 12.4, 0.22, "一个专家、一个 token。dy 和 y 一样长，但 dy 不是 y。", 14, MUTED)
+    text(slide, 0.34, 0.18, 12.65, 0.43, "MoE 以存代算：存下两个中间向量，反向少做两次矩阵乘", 26, BLACK, True)
+    text(slide, 0.36, 0.66, 12.42, 0.24, "以单层、一个专家处理一个 token 为例；对比按需重算与保存复用两种策略。", 13, MUTED)
 
-    rect(slide, 0.28, 0.84, 7.55, 3.05, WHITE, LINE, 0.04)
-    text(slide, 0.44, 0.92, 4.5, 0.22, "1  前向：算出答案 y", 15, BLUE, True)
-    forward_row(slide, 1.24, ("x", "[7168]"), ("Wgate", "[7168×3072]"), ("gate", "[3072]"), (BLUE, "C46B2F", GREEN))
-    forward_row(slide, 1.86, ("x", "[7168]"), ("Wup", "[7168×3072]"), ("up", "[3072]"), (BLUE, "C46B2F", GREEN))
-    forward_row(slide, 2.48, ("h", "[3072]"), ("Wdown", "[3072×7168]"), ("y 答案", "[7168]"), (GREEN, "C46B2F", BLUE))
-    text(slide, 0.46, 3.12, 7.15, 0.55, "h 由 gate 和 up 逐个相乘得到，形状仍是 [3072]。\n三次矩阵乘合计 6 × 7168 × 3072 = 1.321×10⁸ 次运算。", 13, INK)
+    rect(slide, 0.28, 1.02, 12.77, 1.63, WHITE, LINE)
+    text(slide, 0.45, 1.12, 5.0, 0.24, "01  前向：专家怎么算出输出 y？", 15, BLUE, True)
+    y = 1.88
+    node(slide, 0.47, y, 1.24, "输入 x", "[1×7168]")
+    segment(slide, 1.71, y, 1.88, y)
+    segment(slide, 1.88, y - 0.24, 1.88, y + 0.24)
+    segment(slide, 5.02, y - 0.24, 5.02, y + 0.24)
+    for cy, label in ((y - 0.24, "g = x @ Wg"), (y + 0.24, "u = x @ Wu")):
+        arrow(slide, 1.88, cy, 2.06)
+        rect(slide, 2.08, cy - 0.18, 2.78, 0.36, GREEN_SOFT)
+        text(slide, 2.12, cy - 0.10, 2.70, 0.22, f"{label}   [1×3072]", 12, GREEN, True, PP_ALIGN.CENTER)
+        segment(slide, 4.86, cy, 5.02, cy)
+    arrow(slide, 5.02, y, 5.26)
+    node(slide, 5.28, y, 2.07, "h = SiLU(g) ⊙ u", "[1×3072]", GOLD_SOFT, GOLD)
+    arrow(slide, 7.35, y, 7.64)
+    node(slide, 7.66, y, 1.83, "y = h @ Wd", "[1×7168]")
+    arrow(slide, 9.49, y, 9.78)
+    node(slide, 9.80, y, 3.03, "交给后续网络", "最终得到标量损失 L", BLUE, WHITE)
+    text(slide, 0.49, 2.32, 12.27, 0.21, "权重形状：Wg、Wu 为 [7168×3072]；Wd 为 [3072×7168]。   @ 矩阵乘   ·   ⊙ 逐元素乘   ·   ᵀ 转置", 11.5, MUTED)
 
-    rect(slide, 8.00, 0.84, 5.02, 3.05, GOLD_SOFT, None, 0.04)
-    text(slide, 8.16, 0.96, 4.7, 0.24, "2  反向：退回修改单 dy", 15, GOLD, True)
-    text(slide, 8.16, 1.32, 4.7, 0.36, "把 7168 个数缩成 2 个来看", 13, MUTED)
-    rect(slide, 8.16, 1.74, 4.68, 0.78, WHITE, None, 0.08)
-    text(slide, 8.30, 1.82, 4.4, 0.28, "y = [0.2,  0.8]", 16, BLUE, True)
-    text(slide, 8.30, 2.12, 4.4, 0.28, "专家交出去的答案", 13, INK)
-    rect(slide, 8.16, 2.64, 4.68, 0.98, WHITE, None, 0.08)
-    text(slide, 8.30, 2.72, 4.4, 0.28, "dy = [0.01,  -0.03]", 16, RED, True)
-    text(slide, 8.30, 3.04, 4.4, 0.46, "第一个再大一点，第二个再小一点。\n这是修改意见，不是把 y 退回来。", 13, INK)
+    text(slide, 0.45, 2.72, 12.4, 0.26, "02  策略差异：反向都需要 g、u，但从哪里拿？", 15, BLUE, True)
+    compare(
+        slide, 0.28, "AS IS  |  只留 x，反向重算",
+        "前向：保存 x，不保存 g 和 u。",
+        "反向：用 x 和 Wg、Wu 重算 g、u，再逐元素算 h。",
+        "额外计算：2 × (2 × 7168 × 3072) ≈ 88.1 MFLOPs", RED, RED_SOFT,
+    )
+    compare(
+        slide, 6.81, "TO BE  |  多存 g、u，反向复用",
+        "前向：除 x 外，把 g、u 写入 HBM。",
+        "反向：从 HBM 读回 g、u，同样逐元素算 h。",
+        "额外容量：2 × 3072 × 2 B = 12 KiB（BF16）", GREEN, GREEN_SOFT,
+    )
 
-    rect(slide, 0.28, 4.04, 12.74, 1.42, WHITE, LINE, 0.04)
-    text(slide, 0.44, 4.12, 6.0, 0.22, "3  改权重时，把原料和修改单配在一起", 15, BLUE, True)
-    text(slide, 0.44, 4.42, 12.3, 0.88, "改最后一块权重：dWdown = h 外积 dy。h 是 [3072]，dy 是 [7168]，得到 [3072×7168]。\n改前两块权重：dWgate = x 外积 dgate，dWup = x 外积 dup。x 是 [7168]。\ndgate 和 dup 由 dy 顺着权重传回到 gate、up 之后，再和 gate、up 逐个相乘得到。", 14, INK)
+    rect(slide, 0.28, 4.52, 12.77, 2.52, WHITE, LINE)
+    text(slide, 0.45, 4.62, 12.4, 0.28, "03  反向：拿到中间量后，两种方案做同样的梯度计算", 15, BLUE, True)
+    text(slide, 0.45, 4.99, 12.4, 0.23, "后续网络传回 dy = ∂L/∂y [1×7168]：它表示损失对 y 的敏感度，不是 y，也不是要加到 y 上的改变量。", 12, INK)
 
-    rect(slide, 0.28, 5.62, 6.28, 1.52, RED_SOFT, None, 0.05)
-    text(slide, 0.44, 5.72, 5.95, 0.24, "AS IS", 16, RED, True)
-    text(slide, 0.44, 6.04, 5.95, 0.92, "dy 到达时，gate 和 up 已经丢了，h 也没了。\n只能用 x 把三次矩阵乘重做一遍，\n再拿着重做出来的 h 去配 dy。", 14, INK)
-    rect(slide, 6.72, 5.62, 6.30, 1.52, GREEN_SOFT, None, 0.05)
-    text(slide, 6.88, 5.72, 5.95, 0.24, "TO BE", 16, GREEN, True)
-    text(slide, 6.88, 6.04, 5.95, 0.92, "前向多写下 gate 和 up，各 3072 个数、12 KB。\ndy 一到，先还原 h，再和 dy 做外积。\n三次矩阵乘不用再做。", 14, INK)
+    backward_card(
+        slide, 0.45, 3.87, "① 输出投影：用 h、dy、Wd",
+        "dWd = hᵀ @ dy  [3072×7168]\ndh = dy @ Wdᵀ  [1×3072]",
+        "权重梯度是外积：第 i,j 项 = hᵢ × dyⱼ。",
+    )
+    backward_card(
+        slide, 4.48, 3.85, "② 门控：用 dh、g、u",
+        "dg = dh ⊙ u ⊙ SiLU′(g)\ndu = dh ⊙ SiLU(g)",
+        "两条分支都逐元素求导，不做矩阵乘。",
+        GOLD_SOFT, GOLD,
+    )
+    backward_card(
+        slide, 8.49, 4.39, "③ 输入投影：用 x、dg、du 和权重",
+        "dWg = xᵀ @ dg；dWu = xᵀ @ du\ndx = dg @ Wgᵀ + du @ Wuᵀ  [1×7168]",
+        "权重梯度交给优化器；dx 继续向前一层传。",
+    )
+    text(slide, 0.35, 7.16, 12.61, 0.20, "注：d 表示损失梯度。dy 已由下游给出，不必重算 y；12 KiB 是额外保留容量，收益还要计入 HBM 写入和读回的时间。", 9.5, MUTED)
 
     prs.save(OUT)
     print(OUT)

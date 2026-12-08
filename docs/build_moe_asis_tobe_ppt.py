@@ -84,6 +84,24 @@ def plain(slide, x, y, w, h, fill):
     return shape
 
 
+def chip(slide, x, y, w, h, name, shape, fill, fg=WHITE):
+    rect(slide, x, y, w, h, fill, None, 0.1)
+    text(slide, x + 0.06, y + 0.04, w - 0.12, 0.24, name, 12, fg, True, PP_ALIGN.CENTER)
+    text(slide, x + 0.06, y + 0.28, w - 0.12, 0.24, shape, 11, fg, False, PP_ALIGN.CENTER)
+
+
+def op(slide, x, y, symbol):
+    text(slide, x, y, 0.36, 0.52, symbol, 18, MUTED, True, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+
+
+def forward_row(slide, y, left, weight, right, fills):
+    chip(slide, 0.46, y, 1.28, 0.52, left[0], left[1], fills[0])
+    op(slide, 1.76, y, "×")
+    chip(slide, 2.12, y, 2.05, 0.52, weight[0], weight[1], fills[1])
+    op(slide, 4.18, y, "=")
+    chip(slide, 4.54, y, 1.42, 0.52, right[0], right[1], fills[2])
+
+
 def build():
     prs = Presentation()
     prs.slide_width = Inches(W)
@@ -95,38 +113,35 @@ def build():
     slide.background.fill.fore_color.rgb = rgb(BG)
     plain(slide, 0, 0, W, 0.08, GREEN)
 
-    text(slide, 0.36, 0.16, 10.6, 0.34, "反向求梯度，要的是当时的短向量", 24, BLACK, True)
-    text(slide, 0.38, 0.52, 10.2, 0.24, "一个专家、一个 token。三次大矩阵乘的输入留下了，反向就不用再乘一遍。", 13, MUTED)
+    text(slide, 0.34, 0.14, 12.6, 0.32, "前向留下短向量，反向直接做梯度运算", 24, BLACK, True)
+    text(slide, 0.36, 0.48, 12.4, 0.22, "一个专家、一个 token。方框里是张量形状。", 13, MUTED)
 
-    rect(slide, 0.32, 0.88, 12.68, 1.18, WHITE, LINE, 0.05)
-    text(slide, 0.48, 0.98, 2.0, 0.24, "前向在算什么", 13, BLUE, True)
-    text(slide, 2.40, 0.96, 10.3, 0.96, "输入 x 是长度 7168 的向量。它分别乘三块权重，得到 gate、up，再乘回 y。\n每次矩阵乘含乘和加，三次就是 6 × 7168 × 3072 = 1.321×10⁸ 次运算。", 15, INK)
+    rect(slide, 0.28, 0.78, 8.55, 2.72, WHITE, LINE, 0.04)
+    text(slide, 0.44, 0.86, 4.0, 0.22, "前向的三次矩阵乘", 14, BLUE, True)
+    forward_row(slide, 1.16, ("x", "[7168]"), ("Wgate", "[7168 × 3072]"), ("gate", "[3072]"), (BLUE, "C46B2F", GREEN))
+    forward_row(slide, 1.78, ("x", "[7168]"), ("Wup", "[7168 × 3072]"), ("up", "[3072]"), (BLUE, "C46B2F", GREEN))
+    forward_row(slide, 2.40, ("h", "[3072]"), ("Wdown", "[3072 × 7168]"), ("y", "[7168]"), (GREEN, "C46B2F", BLUE))
+    text(slide, 0.46, 3.02, 8.1, 0.32, "h [3072] = SiLU(gate) × up，逐元素相乘，不是大矩阵乘。", 13, GREEN, True)
 
-    # AS IS
-    rect(slide, 0.32, 2.22, 6.20, 2.72, RED_SOFT, None, 0.05)
-    plain(slide, 0.32, 2.22, 6.20, 0.42, RED)
-    text(slide, 0.48, 2.28, 5.9, 0.30, "AS IS    反向时重做三次矩阵乘", 15, WHITE, True, anchor=MSO_ANCHOR.MIDDLE)
-    text(slide, 0.50, 2.78, 5.85, 1.95, "前向只记住 x，14 KB。gate 和 up 随即丢掉。\n\n反向手里只有 x，和上一层传回的梯度。\n只能用 x 把三次矩阵乘再跑一遍，重新得到 gate 和 up，\n然后才能算权重梯度和要回传的梯度。", 14, INK)
+    rect(slide, 8.98, 0.78, 4.04, 2.72, GOLD_SOFT, None, 0.04)
+    text(slide, 9.14, 0.92, 3.72, 0.24, "6 从哪来", 14, GOLD, True)
+    text(slide, 9.14, 1.28, 3.72, 1.95, "一次矩阵乘 = 2 × 两边长度\n乘一次、加一次。\n\n三块权重各一次：\n3 × 2 × 7168 × 3072\n= 1.321×10⁸ 次运算", 14, INK)
 
-    # TO BE
-    rect(slide, 6.70, 2.22, 6.30, 2.72, GREEN_SOFT, None, 0.05)
-    plain(slide, 6.70, 2.22, 6.30, 0.42, GREEN)
-    text(slide, 6.86, 2.28, 6.0, 0.30, "TO BE    前向留下 gate 和 up", 15, WHITE, True, anchor=MSO_ANCHOR.MIDDLE)
-    text(slide, 6.88, 2.78, 5.95, 1.95, "前向除了 x，再写下这个专家的 gate 和 up，12 KB。\n\n反向把 x、gate、up 读回来。\n逐元素算出中间结果后，直接求梯度。\n那 1.321×10⁸ 次矩阵乘不再执行。", 14, INK)
+    rect(slide, 0.28, 3.64, 12.74, 2.18, WHITE, LINE, 0.04)
+    text(slide, 0.44, 3.72, 6.0, 0.22, "梯度在做两种运算", 14, BLUE, True)
+    rect(slide, 0.44, 4.04, 6.05, 1.60, BLUE_SOFT if False else "E8F0F8", None, 0.05)
+    text(slide, 0.58, 4.12, 5.8, 0.24, "权重梯度 = 输入 外积 传回梯度", 13, BLUE, True)
+    text(slide, 0.58, 4.42, 5.75, 1.10, "dWgate [7168×3072] = x [7168] ⊗ dgate [3072]\ndWup 同样用 x 和 dup\ndWdown [3072×7168] = h [3072] ⊗ dy [7168]", 13, INK)
+    rect(slide, 6.65, 4.04, 6.15, 1.60, GREEN_SOFT, None, 0.05)
+    text(slide, 6.80, 4.12, 5.85, 0.24, "往回传 = 传回梯度 × 权重转置", 13, GREEN, True)
+    text(slide, 6.80, 4.42, 5.85, 1.10, "dh [3072] = dy [7168] × Wdown 转置\ndx [7168] = dgate × Wgate 转置\n        + dup × Wup 转置", 13, INK)
 
-    rect(slide, 0.32, 5.10, 12.68, 1.95, GOLD_SOFT, None, 0.05)
-    text(slide, 0.50, 5.22, 4.2, 0.26, "梯度计算要求的输入", 15, GOLD, True)
-    items = [
-        ("x", "当初送进专家的向量\n长度 7168，14 KB"),
-        ("gate", "第一次矩阵乘的结果\n长度 3072"),
-        ("up", "第二次矩阵乘的结果\n长度 3072"),
-    ]
-    for i, (name, body) in enumerate(items):
-        x = 0.50 + i * 2.55
-        rect(slide, x, 5.58, 2.40, 1.28, WHITE, None, 0.08)
-        text(slide, x + 0.12, 5.66, 2.16, 0.28, name, 16, BLUE, True)
-        text(slide, x + 0.12, 5.98, 2.16, 0.74, body, 12, INK)
-    text(slide, 8.20, 5.62, 4.50, 1.20, "gate 和 up 逐元素相乘，就得到第三次矩阵乘的输入。\n这一步很便宜。\n7 个专家一共多记 86 KB，少做 9.25×10⁸ 次运算。", 14, INK, True, anchor=MSO_ANCHOR.MIDDLE)
+    rect(slide, 0.28, 5.96, 6.28, 1.22, RED_SOFT, None, 0.05)
+    text(slide, 0.44, 6.04, 5.95, 0.22, "AS IS", 14, RED, True)
+    text(slide, 0.44, 6.30, 5.95, 0.76, "只留了 x。反向缺少 gate、up 和 h，\n先把前向三次矩阵乘重做，再做外积和转置乘。", 13, INK)
+    rect(slide, 6.72, 5.96, 6.30, 1.22, GREEN_SOFT, None, 0.05)
+    text(slide, 6.88, 6.04, 5.95, 0.22, "TO BE", 14, GREEN, True)
+    text(slide, 6.88, 6.30, 5.95, 0.76, "留下 gate 和 up，各 3072。h 由它们逐元素得到。\n反向直接做上面的外积和转置乘。", 13, INK)
 
     prs.save(OUT)
     print(OUT)

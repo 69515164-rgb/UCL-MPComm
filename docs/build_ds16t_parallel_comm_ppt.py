@@ -7,7 +7,7 @@ from pathlib import Path
 
 from pptx import Presentation
 from pptx.dml.color import RGBColor
-from pptx.enum.shapes import MSO_SHAPE
+from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Emu, Inches, Pt
 
@@ -85,6 +85,24 @@ def plain(slide, x, y, w, h, fill):
     return shape
 
 
+def segment(slide, x1, y1, x2, y2):
+    connector = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(x1), Inches(y1), Inches(x2), Inches(y2))
+    connector.line.color.rgb = rgb(MUTED)
+    connector.line.width = Pt(1.25)
+
+
+def arrow(slide, x1, y, x2):
+    segment(slide, x1, y, x2, y)
+    segment(slide, x2 - 0.07, y - 0.05, x2, y)
+    segment(slide, x2 - 0.07, y + 0.05, x2, y)
+
+
+def step_box(slide, x, y, w, h, title, detail, fill, color):
+    rect(slide, x, y, w, h, fill)
+    text(slide, x + 0.06, y + 0.08, w - 0.12, 0.42, title, 12, color, True, PP_ALIGN.CENTER)
+    text(slide, x + 0.06, y + 0.50, w - 0.12, h - 0.58, detail, 10, color, align=PP_ALIGN.CENTER)
+
+
 def card(slide, x, y, w, h, title, body, accent, fill, title_size=15, body_size=13):
     rect(slide, x, y, w, h, fill)
     text(slide, x + 0.18, y + 0.12, w - 0.36, 0.30, title, title_size, accent, True)
@@ -98,7 +116,7 @@ def new_slide(prs, page, title, subtitle):
     plain(slide, 0, 0, W, 0.08, GREEN)
     text(slide, 0.38, 0.20, 10.6, 0.40, title, 24, BLACK, True)
     text(slide, 0.40, 0.62, 10.8, 0.28, subtitle, 13, MUTED)
-    text(slide, 12.15, 0.24, 0.82, 0.28, f"{page}/5", 12, MUTED, align=PP_ALIGN.RIGHT)
+    text(slide, 12.15, 0.24, 0.82, 0.28, f"{page}/6", 12, MUTED, align=PP_ALIGN.RIGHT)
     return slide
 
 
@@ -234,22 +252,24 @@ def build():
     card(
         slide, 4.58, 1.08, 4.20, 3.55, "组大小必须对齐",
         "tp × cp × f_a = ep × f_e\n\n"
-        "f_a：Attention FSDP 组\n"
-        "f_e：专家 FSDP 组\n\n"
-        "校验例：\n"
-        "8 × 4 × 4 = 32 × 4\n"
-        "= 128 卡 / 阶段",
+        "tp：张量并行卡数\n"
+        "cp：上下文并行卡数\n"
+        "ep：专家并行卡数\n"
+        "f_a：Attention 分片卡数\n"
+        "f_e：专家权重分片卡数\n\n"
+        "校验例：8×4×4 = 32×4 = 128 卡",
         GREEN, GREEN_SOFT,
     )
     card(
         slide, 8.94, 1.08, 4.05, 3.55, "三个基础量",
-        "S：副本内一个微批的 token\n"
-        "b：激活字节，BF16 取 2\n"
-        "b_w、b_g：权重、梯度字节\n\n"
-        "本卡 MoE token：\n"
-        "T = S / (cp × tp)\n\n"
-        "一个 CP 分片：\n"
-        "S_cp = S / cp",
+        "S：副本内一个微批的 token 数\n"
+        "T：本卡进入 MoE 的 token 数\n"
+        "S_cp：一个 CP 分片的 token 数\n"
+        "K：每个 token 选中的专家数\n"
+        "H：隐藏维，等于 7168\n"
+        "b：激活字节；BF16 为 2\n"
+        "b_w：权重字节；b_g：梯度字节\n"
+        "M：一个优化器步里的微批数",
         GOLD, GOLD_SOFT,
     )
     rect(slide, 0.32, 4.82, 12.67, 2.28, WHITE, LINE)
@@ -267,25 +287,26 @@ def build():
     card(
         slide, 0.32, 1.08, 6.30, 5.95, "EP：路由专家的 All-to-All",
         "每层、每卡、前向发送\n"
-        "V_ep = 2 × T × K × H × b × (ep − 1) / ep\n\n"
-        "两项分别是 dispatch 和 combine。\n"
-        "均衡时，本卡专家占 1/ep，发往其他卡的比例是 (ep − 1) / ep。\n\n"
-        "反向梯度形状相同。字节仍是 b 时：\n"
-        "前后向 = 2 × V_ep\n"
-        "61 层再乘 61。\n\n"
-        "校验例一个微批、61 层：\n"
+        "V_ep = 2 × T × K × H × b × (ep − 1) / ep\n"
+        "V_ep：本层前向发送字节\n"
+        "2：dispatch 与 combine 各一次\n"
+        "(ep−1)/ep：发往其他卡的比例\n\n"
+        "反向梯度形状相同、字节仍为 b：\n"
+        "前后向 = 2 × V_ep，再乘 61 层。\n\n"
+        "校验例一个微批：\n"
         f"{gb(counts['ep'])} / 卡",
         RED, RED_SOFT, 16, 14,
     )
     card(
         slide, 6.80, 1.08, 6.20, 5.95, "TP：Attention 和共享专家",
         "一次 All-Gather 或 Reduce-Scatter\n"
-        "V_tp = (tp − 1) / tp × S_cp × H × b\n\n"
-        "每层前向 4 次：Attention 进、出，共享专家进、出。反向同样 4 次。\n"
-        "前后向 = 8 × V_tp\n\n"
-        "路由专家不再做 TP 集合通信。\n"
-        "61 层把单层结果乘 61。\n\n"
-        "校验例一个微批、61 层：\n"
+        "V_tp = (tp − 1) / tp × S_cp × H × b\n"
+        "V_tp：这一次集合通信的发送字节\n"
+        "(tp−1)/tp：Ring 需要发出的比例\n"
+        "S_cp = S / cp\n\n"
+        "每层前向 4 次，反向再 4 次。\n"
+        "前后向 = 8 × V_tp，再乘 61 层。\n\n"
+        "校验例一个微批：\n"
         f"{gb(counts['tp'])} / 卡",
         BLUE, BLUE_SOFT, 16, 14,
     )
@@ -297,7 +318,7 @@ def build():
         slide, 0.52, 1.60, 12.2, 0.82,
         "边界点对点：V_p2p = min(m, T) × d × b\n"
         "压缩 KV All-Gather：V_cp = (cp − 1) / cp × (S / (tp × m)) × d × b\n"
-        "梯度字节仍为 b 时，前后向 = 2 × (V_p2p + V_cp)。m 是压缩窗口，d 是该层要交换的元素宽度。",
+        "V_p2p、V_cp：本层相应通信的发送字节。m：多少个 token 压成 1 个。d：每个 KV 向量的元素数。",
         15,
     )
     card(
@@ -329,9 +350,9 @@ def build():
     text(
         slide, 0.52, 1.62, 12.2, 1.55,
         "V = W × (1 − 1/f) × 字节\n"
-        "权重 All-Gather 用 b_w。每微批都释放完整权重时，前向、反向各一次，微批内为 2V。\n"
-        "前向后保留完整权重时，反向 All-Gather 为 0。\n"
-        "梯度 Reduce-Scatter 用 b_g，一个优化器步一次，不随微批数增加。",
+        "V：一次集合通信的接收字节。W：本卡要凑齐的参数个数。f：f_a 或 f_e。\n"
+        "权重 All-Gather 乘 b_w。每微批都释放时，前向和反向各一次，合计 2V。\n"
+        "梯度 Reduce-Scatter 乘 b_g，一个优化器步一次。",
         15,
     )
     card(
@@ -378,7 +399,9 @@ def build():
         f"{gb(counts['microbatch'])} / 卡\n\n"
         "其中一个优化器步再加一次梯度通信：\n"
         f"{gb(counts['grad'])} / 卡\n\n"
-        "M 个微批时，前五项乘 M；梯度项不乘。",
+        "M 个微批时，前五项乘 M。\n"
+        "M：一个优化器步里的微批数。\n"
+        "梯度项每个优化器步只算一次。",
         GREEN, GREEN_SOFT, 16, 14,
     )
     text(
@@ -387,6 +410,54 @@ def build():
         "前向后保留完整权重时，Attention 和专家的反向接收分别变为 0，专家项从 "
         f"{gb(counts['expert_fb'])} 降到 {gb(counts['expert_once'])}。这是公式结果，不是推荐切分。",
         14, MUTED,
+    )
+
+    slide = new_slide(prs, 6, "一层通信的发生顺序", "方框只表示通信。中间的矩阵计算不计入通信量。")
+    text(slide, 0.38, 1.05, 3.2, 0.28, "前向", 14, BLUE, True)
+    forward = [
+        ("1  拉 W_a", "Attention 权重\nAll-Gather", BLUE_SOFT, BLUE),
+        ("2  TP 进入", "集合本 CP 分片\n的隐藏向量", BLUE_SOFT, BLUE),
+        ("3  CP", "补边界\n再聚合压缩 KV", GREEN_SOFT, GREEN),
+        ("4  TP 退出", "把注意力结果\n归回各卡", BLUE_SOFT, BLUE),
+        ("5  共享专家", "再做一次\nTP 进和出", BLUE_SOFT, BLUE),
+        ("6  拉 W_e", "专家权重\nAll-Gather", RED_SOFT, RED),
+        ("7  EP", "dispatch\n计算后 combine", RED_SOFT, RED),
+    ]
+    y = 1.42
+    box_w, box_h, gap = 1.58, 1.18, 0.18
+    x0 = 0.38
+    for index, (title, detail, fill, color) in enumerate(forward):
+        x = x0 + index * (box_w + gap)
+        step_box(slide, x, y, box_w, box_h, title, detail, fill, color)
+        if index < len(forward) - 1:
+            arrow(slide, x + box_w, y + box_h / 2, x + box_w + gap)
+    text(slide, 0.38, 2.82, 12.4, 0.28, "反向沿同一条依赖往回走。前向后仍保留完整权重时，标成“再拉”的两步不发生。", 13, MUTED)
+
+    text(slide, 0.38, 3.25, 3.2, 0.28, "反向", 14, RED, True)
+    backward = [
+        ("1  EP 梯度", "combine 与\ndispatch 的梯度", RED_SOFT, RED),
+        ("2  再拉 W_e", "已释放时\n重新 All-Gather", RED_SOFT, RED),
+        ("3  共享专家", "梯度的\nTP 集合通信", BLUE_SOFT, BLUE),
+        ("4  CP 梯度", "交还边界\n和压缩 KV 梯度", GREEN_SOFT, GREEN),
+        ("5  TP 梯度", "注意力输出梯度\n与输入梯度", BLUE_SOFT, BLUE),
+        ("6  再拉 W_a", "已释放时\n重新 All-Gather", BLUE_SOFT, BLUE),
+    ]
+    y = 3.62
+    back_w = 1.86
+    back_gap = 0.20
+    for index, (title, detail, fill, color) in enumerate(backward):
+        x = x0 + index * (back_w + back_gap)
+        step_box(slide, x, y, back_w, box_h, title, detail, fill, color)
+        if index < len(backward) - 1:
+            arrow(slide, x + back_w, y + box_h / 2, x + back_w + back_gap)
+
+    rect(slide, 0.38, 5.15, 12.55, 1.85, GOLD_SOFT)
+    text(slide, 0.58, 5.32, 12.1, 0.30, "优化器步末尾", 15, GOLD, True)
+    text(
+        slide, 0.58, 5.72, 12.1, 1.05,
+        "全部微批的梯度累积完成后，分别对 W_a 和 W_e 做一次 Reduce-Scatter。\n"
+        "这一步使用 b_g，不随微批数 M 增加。它不插在每一层的前向和反向之间。",
+        15,
     )
 
     prs.save(OUT)

@@ -122,73 +122,36 @@ def build():
     foot = "抽象原理  |  重计算用计算换存储  |  专家不均用最慢卡定义一步"
 
     s1 = prs.slides.add_slide(prs.slide_layouts[6])
-    chrome(s1, 1, [("前向激活超过 HBM 就丢掉，", INK), ("反向先重算再算梯度", RED)], foot)
+    chrome(s1, 1, [("XX 超过 HBM 就丢掉，", INK), ("反向重算 XX 再算梯度", RED)], foot)
 
-    section(s1, 0.42, 0.78, "前向")
-    fwd = [
-        (0.42, NAVY, "算出激活 XX"),
-        (3.55, RED, "XX 超过 HBM"),
-        (6.68, RED, "丢掉 XX"),
-        (9.81, TEAL, "只留检查点"),
-    ]
+    section(s1, 0.42, 0.82, "前向")
+    fwd = [(0.42, NAVY, "算出 XX"), (4.55, RED, "XX 超过 HBM"), (8.68, RED, "丢掉 XX")]
     for i, (x, color, label) in enumerate(fwd):
-        rect(s1, x, 1.12, 2.55, 0.70, color)
-        text(s1, x, 1.28, 2.55, 0.38, label, 16, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-        if i < 3:
-            arrow(s1, x + 2.62, 1.38)
+        rect(s1, x, 1.18, 3.35, 0.78, color)
+        text(s1, x, 1.36, 3.35, 0.42, label, 18, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        if i < 2:
+            arrow(s1, x + 3.48, 1.48)
 
-    down = s1.shapes.add_shape(MSO_SHAPE.DOWN_ARROW, Inches(10.85), Inches(1.92), Inches(0.22), Inches(0.36))
-    down.fill.solid()
-    down.fill.fore_color.rgb = rgb(RED)
-    down.line.fill.background()
-
-    section(s1, 0.42, 2.28, "反向")
-    bwd = [
-        (0.42, NAVY, "反向需要 XX"),
-        (3.55, RED, "重算 XX"),
-        (6.68, NAVY, "用 XX 算梯度"),
-        (9.81, TEAL, "梯度交给优化器"),
-    ]
+    section(s1, 0.42, 2.18, "反向")
+    bwd = [(0.42, RED, "重算 XX"), (4.55, NAVY, "用 XX 算梯度")]
     for i, (x, color, label) in enumerate(bwd):
-        rect(s1, x, 2.62, 2.55, 0.70, color)
-        text(s1, x, 2.78, 2.55, 0.38, label, 16, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-        if i < 3:
-            arrow(s1, x + 2.62, 2.88)
+        rect(s1, x, 2.54, 3.35, 0.78, color)
+        text(s1, x, 2.72, 3.35, 0.42, label, 18, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        if i < 1:
+            arrow(s1, x + 3.48, 2.84)
 
-    section(s1, 0.42, 3.52, "XX 默认是什么")
-    rect(s1, 0.42, 3.86, 6.20, 2.20, PALE)
-    text(s1, 0.56, 3.96, 5.95, 0.28, "丢掉，反向重算", 14, True, RED)
-    text(
-        s1,
-        0.56,
-        4.30,
-        5.95,
-        1.60,
-        "层输入、mHC 四路残差\n"
-        "Attention 前的 RMSNorm 输入\n"
-        "MoE 前的 RMSNorm 输入\n"
-        "重算内容：残差混合、Sinkhorn、归一化",
-        14,
-        False,
-        INK,
-    )
-    rect(s1, 6.85, 3.86, 6.05, 2.20, TEAL_BG)
-    text(s1, 7.00, 3.96, 5.75, 0.28, "留下，反向直接用", 14, True, TEAL)
-    text(
-        s1,
-        7.00,
-        4.30,
-        5.75,
-        1.60,
-        "Q、KV、O 投影输出\n"
-        "压缩 KV、indexer key、TopK、LSE\n"
-        "专家输出 g、u，以及 h\n"
-        "只有 g、u 超过 HBM 时，才改成丢掉再重算",
-        14,
-        False,
-        INK,
-    )
-    judgment(s1, "原理判断", "前向丢掉 XX，是因为 XX 超过 HBM。反向先把 XX 重算出来，再用它计算梯度。")
+    section(s1, 0.42, 3.56, "XX 分三类")
+    cats = [
+        (0.42, "残差", "层输入\nmHC 四路残差", "反向重算残差混合"),
+        (4.55, "归一化", "Attention 前输入\nMoE 前输入", "反向重算 RMSNorm"),
+        (8.68, "放不下才算", "专家 g、u", "默认留下\n超过 HBM 才重算"),
+    ]
+    for x, title, body, note in cats:
+        rect(s1, x, 3.92, 3.85, 2.10, PALE if title != "放不下才算" else TEAL_BG)
+        text(s1, x + 0.16, 4.04, 3.55, 0.32, title, 16, True, RED if title != "放不下才算" else TEAL)
+        text(s1, x + 0.16, 4.42, 3.55, 0.70, body, 15, True, INK)
+        text(s1, x + 0.16, 5.18, 3.55, 0.64, note, 13, False, MUTED)
+    judgment(s1, "原理判断", "前向丢掉的 XX 是残差和归一化输入。反向先重算这三类，再计算梯度。")
 
     s2 = prs.slides.add_slide(prs.slide_layouts[6])
     chrome(s2, 2, [("最忙的卡没算完，", INK), ("前后的通信和下一层都在等", RED)], foot)

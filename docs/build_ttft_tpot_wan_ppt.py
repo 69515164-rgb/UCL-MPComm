@@ -117,6 +117,36 @@ def set_cell(cell, value, size, bold, color, fill):
         set_font(run, size, bold, color)
 
 
+def chrome(slide, page, title_parts, foot):
+    rich_title(slide, title_parts)
+    text(slide, 0.40, 6.97, 0.36, 0.30, f"{page:02d}", 13, True, RED)
+    rect(slide, 0.78, 7.08, 0.01, 0.16, LINE)
+    text(slide, 0.92, 6.97, 10.4, 0.30, foot, 11, False, MUTED)
+    if LOGO.exists():
+        slide.shapes.add_picture(str(LOGO), Inches(11.85), Inches(6.92), Inches(1.05), Inches(0.24))
+
+
+def judgment(slide, sentence):
+    rect(slide, 0.42, 6.28, 12.50, 0.52, PALE)
+    rect(slide, 0.42, 6.28, 0.06, 0.52, RED)
+    text(slide, 0.60, 6.38, 1.45, 0.32, "协议判断", 13, True, RED, anchor=MSO_ANCHOR.MIDDLE)
+    text(slide, 2.10, 6.36, 10.60, 0.36, sentence, 12, True, INK, anchor=MSO_ANCHOR.MIDDLE)
+
+
+def protocol_slide(prs, page, title_parts, principle, process_rows, format_rows, sentence):
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    chrome(slide, page, title_parts, "协议洞察  |  原理、通信过程、协议格式")
+    section(slide, 0.42, 0.62, "原理")
+    rect(slide, 0.42, 0.88, 12.50, 0.78, ZEBRA)
+    text(slide, 0.56, 0.96, 12.22, 0.62, principle, 13, False, INK)
+    section(slide, 0.42, 1.78, "通信过程")
+    table(slide, 0.42, 2.04, 12.50, 1.78, process_rows, [1.20, 2.40, 8.90], 11)
+    section(slide, 0.42, 3.94, "协议格式")
+    table(slide, 0.42, 4.20, 12.50, 1.96, format_rows, [3.00, 3.50, 6.00], 11)
+    judgment(slide, sentence)
+    return slide
+
+
 def table(slide, x, y, w, h, rows, widths, size=10):
     shape = slide.shapes.add_table(len(rows), len(rows[0]), Inches(x), Inches(y), Inches(w), Inches(h))
     tbl = shape.table
@@ -134,7 +164,7 @@ def build():
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
-    prs.core_properties.title = "客户端 TTFT 和 TPOT：广域路径、公式和体验因素"
+    prs.core_properties.title = "客户端 TTFT 和 TPOT，以及 HTTP/2、gRPC、WebSocket、TCP+TLS"
     slide = prs.slides.add_slide(prs.slide_layouts[6])
 
     rich_title(slide, [("客户端 API 经广域到达推理集群，", INK), ("首 token 和后续 token 再沿原路返回", RED)])
@@ -232,6 +262,98 @@ def build():
     rect(slide, 0.42, 6.28, 0.06, 0.52, RED)
     text(slide, 0.60, 6.38, 1.45, 0.32, "口径判断", 13, True, RED, anchor=MSO_ANCHOR.MIDDLE)
     text(slide, 2.10, 6.36, 10.60, 0.36, "客户端 TTFT 含广域往返。TPOT 主要看出字间隔，广域抖动和代理缓冲仍会进入客户端感受。", 12, True, INK, anchor=MSO_ANCHOR.MIDDLE)
+
+    protocol_slide(
+        prs,
+        2,
+        [("HTTP/2 用二进制帧在一条连接上并行多个流，", INK), ("流式响应可持续送出 DATA", RED)],
+        "HTTP/2 把请求和响应拆成二进制帧，在一条 TCP 连接上用 Stream 并行传输。头部用 HPACK 压缩。它解决了 HTTP/1.1 同一连接上请求必须排队的问题，但 TCP 丢包仍会堵住这条连接上的所有流。",
+        [
+            ["步骤", "方向", "做什么"],
+            ["1", "双方", "先完成 TCP 连接，HTTPS 场景再完成 TLS 握手"],
+            ["2", "客户端", "发送连接前言 PRI * HTTP/2.0，随后双方交换 SETTINGS"],
+            ["3", "客户端", "用 HEADERS 帧打开一个 Stream，请求体放在后续 DATA 帧"],
+            ["4", "服务端", "用 HEADERS 返回状态，再用 DATA 帧持续送出响应"],
+            ["5", "双方", "用 END_STREAM 结束该流，或用 RST_STREAM 中止；连接本身可继续复用"],
+        ],
+        [
+            ["字段", "长度", "含义"],
+            ["Length", "24 bit", "帧载荷长度，不含这 9 字节帧头"],
+            ["Type / Flags", "8 bit + 8 bit", "帧类型和标志，例如 END_STREAM、END_HEADERS"],
+            ["R + Stream ID", "1 bit + 31 bit", "保留位和流编号；0 号流用于连接控制"],
+            ["Payload", "Length 字节", "帧内容。常见类型：DATA、HEADERS、SETTINGS、WINDOW_UPDATE、PING、GOAWAY"],
+        ],
+        "HTTP/2 的流式 DATA 可以承载后续 token。首次 TTFT 仍要先付 TCP 和 TLS 建连时间。",
+    )
+
+    protocol_slide(
+        prs,
+        3,
+        [("gRPC 跑在 HTTP/2 上，", INK), ("一次调用占用一个 Stream，消息带长度前缀", RED)],
+        "gRPC 用 HTTP/2 传输。一次 RPC 对应一个 Stream。消息前面有 1 字节压缩标志和 4 字节长度，载荷常见为 Protobuf。服务端流适合模型连续返回 token：先回头，再连续送 DATA，最后用 Trailer 给出 grpc-status。",
+        [
+            ["步骤", "方向", "做什么"],
+            ["1", "双方", "建立 HTTP/2 连接，通常外面再套 TLS"],
+            ["2", "客户端", "HEADERS 带 :method=POST、:path=/服务/方法、content-type=application/grpc"],
+            ["3", "客户端", "DATA 帧发送一条长度前缀消息；客户端流可以连续发送多条"],
+            ["4", "服务端", "先回 HEADERS，再按服务端流连续发送 DATA 消息"],
+            ["5", "服务端", "用 Trailer 返回 grpc-status 和 grpc-message，结束这次 RPC"],
+        ],
+        [
+            ["字段", "长度", "含义"],
+            ["Compressed-Flag", "1 byte", "0 表示未压缩，1 表示消息已压缩"],
+            ["Message-Length", "4 byte", "后面消息的字节数，大端序"],
+            ["Message", "Message-Length", "一条 RPC 消息，常见为 Protobuf 编码"],
+            ["承载方式", "HTTP/2 帧", "上述消息放在 DATA 帧里；状态码放在结束时的 Trailer HEADERS"],
+        ],
+        "gRPC 的服务端流可以连续返回 token。它不替代 HTTP/2，而是在 HTTP/2 帧里再封装一层消息。",
+    )
+
+    protocol_slide(
+        prs,
+        4,
+        [("WebSocket 先用 HTTP 升级，", INK), ("之后变成可双向推送的帧通道", RED)],
+        "WebSocket 先走一次 HTTP 升级握手，成功后不再按一问一答传输，而是双方随时发送帧。适合服务端持续推送 token。客户端发出的帧必须掩码，服务端发出的帧不掩码。加密版本是 WSS，外面仍是 TLS。",
+        [
+            ["步骤", "方向", "做什么"],
+            ["1", "双方", "完成 TCP 连接；WSS 再完成 TLS 握手"],
+            ["2", "客户端", "发送 HTTP GET，带 Upgrade: websocket、Connection: Upgrade、Sec-WebSocket-Key"],
+            ["3", "服务端", "返回 101 Switching Protocols，并带回 Sec-WebSocket-Accept"],
+            ["4", "双方", "之后直接交换 WebSocket 帧，文本帧或二进制帧都可承载 token"],
+            ["5", "双方", "用 Ping/Pong 保活，用 Close 帧关闭通道"],
+        ],
+        [
+            ["字段", "长度", "含义"],
+            ["FIN + Opcode", "1 byte", "FIN 表示是否为消息最后一帧；Opcode 区分文本、二进制、Close、Ping、Pong"],
+            ["MASK + 长度", "1 byte", "MASK 表示是否带掩码；长度 126 或 127 时后面还有扩展长度"],
+            ["扩展长度", "0 / 2 / 8 byte", "载荷不超过 125 字节时没有这一段"],
+            ["Masking-key + Payload", "0 或 4 byte + 载荷", "客户端帧带 4 字节掩码键，随后是载荷"],
+        ],
+        "WebSocket 升级完成后，首 token 和后续 token 都可以由服务端主动推送，不必每个 token 再发一次 HTTP 请求。",
+    )
+
+    protocol_slide(
+        prs,
+        5,
+        [("TCP 提供可靠字节流，", INK), ("TLS 在其上完成加密、校验和身份认证", RED)],
+        "TCP 负责把字节可靠、按序送到对端。TLS 在 TCP 之上加密应用数据，并校验证书。HTTPS、HTTP/2、gRPC 和 WSS 都建立在 TCP+TLS 上。TLS 1.3 的完整握手通常是 1 个往返，会话恢复可以做到 0 个往返。",
+        [
+            ["步骤", "方向", "做什么"],
+            ["1", "客户端 → 服务端", "TCP SYN"],
+            ["2", "服务端 → 客户端", "TCP SYN-ACK，客户端再回 ACK，连接建立"],
+            ["3", "客户端 → 服务端", "TLS ClientHello，带上支持的版本、密码套件和密钥份额"],
+            ["4", "服务端 → 客户端", "TLS 1.3 返回 ServerHello，以及加密后的证书和 Finished"],
+            ["5", "双方", "客户端回 Finished 后开始传输加密应用数据；结束时先发 close_notify，再走 TCP 关闭"],
+        ],
+        [
+            ["字段", "长度", "含义"],
+            ["TCP 端口和序号", "2+2+4+4 字节", "源端口、目的端口、序号、确认号，保证字节按序到达"],
+            ["TCP 标志和窗口", "标志位 + 窗口 2 字节", "SYN、ACK、FIN 控制连接；窗口做流量控制。TCP 头最少 20 字节"],
+            ["TLS 记录头", "类型 1 + 版本 2 + 长度 2", "一条 TLS 记录的外层头，后面是记录内容"],
+            ["TLS 记录内容", "长度字段指定", "握手消息或加密后的应用数据。TLS 1.3 外层类型通常写成 23"],
+        ],
+        "首次请求的 TTFT 包含 TCP 三次握手和 TLS 握手。连接复用后，这两段不再重复计入。",
+    )
 
     prs.save(OUT)
     print(OUT)

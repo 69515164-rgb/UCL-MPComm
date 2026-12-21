@@ -93,6 +93,20 @@ def arrow(slide, x, y):
     shape.line.fill.background()
 
 
+def arrow_left(slide, x, y):
+    shape = slide.shapes.add_shape(MSO_SHAPE.LEFT_ARROW, Inches(x), Inches(y), Inches(0.26), Inches(0.14))
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = rgb(RED)
+    shape.line.fill.background()
+
+
+def arrow_down(slide, x, y):
+    shape = slide.shapes.add_shape(MSO_SHAPE.DOWN_ARROW, Inches(x), Inches(y), Inches(0.14), Inches(0.22))
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = rgb(RED)
+    shape.line.fill.background()
+
+
 def section(slide, x, y, title, width=8.0):
     rect(slide, x, y, 0.045, 0.20, RED)
     text(slide, x + 0.12, y - 0.04, width, 0.28, title, 14, True, INK)
@@ -275,10 +289,68 @@ def build():
     judgment(s3, "后向判断", "后向矩阵乘进入分子，而且通常比前向更长。重算和反向通信只进入分母。")
 
     s4 = prs.slides.add_slide(blank)
-    chrome(s4, 4, [("一次矩阵乘，训练要算三遍，", INK), ("MFU 的分子按这三遍计", RED)], foot)
-    section(s4, 0.42, 0.80, "一个线性层 Y = X × W")
+    chrome(s4, 4, [("一层训练把前向和后向接成闭环，", INK), ("后向沿前向原路往回算", RED)], foot)
+    section(s4, 0.42, 0.76, "前向往前走，后向往回走")
+    text(s4, 0.42, 1.18, 0.70, 0.50, "前向", 12, True, TEAL, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    text(s4, 0.42, 2.28, 0.70, 0.50, "后向", 12, True, RED, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+
+    cols = [
+        ("层输入", "输入梯度", NAVY, NAVY),
+        ("Attention", "Attention\n反向", TEAL, TEAL),
+        ("路由", "路由回传", TEAL, TEAL),
+        ("Dispatch", "Dispatch\n反向", RED, RED),
+        ("专家 FFN", "专家反向", TEAL, TEAL),
+        ("Combine", "Combine\n反向", RED, RED),
+        ("层输出", "输出梯度", NAVY, NAVY),
+    ]
+    width = 1.38
+    gap = 0.28
+    total = len(cols) * width + (len(cols) - 1) * gap
+    x0 = 1.18
+    for i, (fwd, bwd, fwd_color, bwd_color) in enumerate(cols):
+        x = x0 + i * (width + gap)
+        rect(s4, x, 1.12, width, 0.58, fwd_color)
+        text(s4, x + 0.03, 1.16, width - 0.06, 0.50, fwd, 11, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        rect(s4, x, 2.24, width, 0.58, bwd_color)
+        text(s4, x + 0.03, 2.28, width - 0.06, 0.50, bwd, 11, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        if i < len(cols) - 1:
+            arrow(s4, x + width + 0.01, 1.34)
+            arrow_left(s4, x + width + 0.01, 2.46)
+    last_x = x0 + (len(cols) - 1) * (width + gap)
+    arrow_down(s4, last_x + width / 2 - 0.07, 1.78)
+    text(s4, last_x - 0.72, 1.76, 0.64, 0.26, "损失", 11, True, MUTED, PP_ALIGN.RIGHT, MSO_ANCHOR.MIDDLE)
+
+    rect(s4, 1.18, 2.96, 0.22, 0.16, TEAL)
+    text(s4, 1.46, 2.92, 2.40, 0.24, "计入分子", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
+    rect(s4, 3.90, 2.96, 0.22, 0.16, RED)
+    text(s4, 4.18, 2.92, 2.80, 0.24, "通信，只进分母", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
+    rect(s4, 7.10, 2.96, 0.22, 0.16, NAVY)
+    text(s4, 7.38, 2.92, 3.20, 0.24, "一层的入口和出口", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
+
     table(
         s4,
+        0.42,
+        3.26,
+        12.50,
+        2.92,
+        [
+            ["环节", "前向做什么", "交给后向", "后向做什么", "对 MFU"],
+            ["Attention", "投影、打分、加权求和", "Q、KV、注意力结果", "算输入梯度和权重梯度", "前后都进分子"],
+            ["路由", "为每个 token 选专家", "专家编号和权重", "按同一路由回传梯度", "计算小，进分子"],
+            ["Dispatch", "把 token 送到专家卡", "路由编号", "把输入梯度送回", "通信，只进分母"],
+            ["专家 FFN", "gate、up、激活、down", "输入；g、u 或重算", "两份梯度；丢掉则先重算", "梯度进分子，重算只进分母"],
+            ["Combine", "送回并加权合并", "路由权重、本层输出", "把输出梯度送回专家卡", "通信，只进分母"],
+        ],
+        [1.55, 2.70, 2.55, 3.15, 2.55],
+        11,
+    )
+    judgment(s4, "闭环判断", "前向留下激活和路由，后向沿同一条路算梯度。矩阵乘和注意力进分子，通信和重算只拉长一步。")
+
+    s5 = prs.slides.add_slide(blank)
+    chrome(s5, 5, [("一次矩阵乘，训练要算三遍，", INK), ("MFU 的分子按这三遍计", RED)], foot)
+    section(s5, 0.42, 0.80, "一个线性层 Y = X × W")
+    table(
+        s5,
         0.42,
         1.16,
         12.50,
@@ -292,10 +364,10 @@ def build():
         [2.40, 3.50, 3.20, 3.40],
         13,
     )
-    section(s4, 0.42, 3.68, "因此训练 FLOP 是前向的 3 倍")
-    rect(s4, 0.42, 4.04, 12.50, 2.05, ZEBRA)
+    section(s5, 0.42, 3.68, "因此训练 FLOP 是前向的 3 倍")
+    rect(s5, 0.42, 4.04, 12.50, 2.05, ZEBRA)
     text(
-        s4,
+        s5,
         0.58,
         4.18,
         12.20,
@@ -308,7 +380,7 @@ def build():
         False,
         INK,
     )
-    judgment(s4, "计量判断", "分子是前向一份加后向两份。分母是做完这些计算、通信和等待所花的一步时间。")
+    judgment(s5, "计量判断", "分子是前向一份加后向两份。分母是做完这些计算、通信和等待所花的一步时间。")
 
     prs.save(OUT)
     print(OUT)

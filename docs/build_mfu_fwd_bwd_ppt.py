@@ -159,18 +159,32 @@ def table(slide, x, y, w, h, rows, widths, size=11):
     return shape
 
 
-def flow(slide, items, y):
+def flow(slide, items, y, width=1.46, gap=0.30, height=0.72, size=11, left=False):
     n = len(items)
-    width = 1.46
-    gap = 0.30
     total = n * width + (n - 1) * gap
     x0 = 0.42 + (12.50 - total) / 2
     for i, (label, color) in enumerate(items):
         x = x0 + i * (width + gap)
-        rect(slide, x, y, width, 0.72, color)
-        text(slide, x + 0.03, y + 0.08, width - 0.06, 0.56, label, 11, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        rect(slide, x, y, width, height, color)
+        text(
+            slide,
+            x + 0.03,
+            y + 0.04,
+            width - 0.06,
+            height - 0.08,
+            label,
+            size,
+            True,
+            WHITE,
+            PP_ALIGN.CENTER,
+            MSO_ANCHOR.MIDDLE,
+        )
         if i < n - 1:
-            arrow(slide, x + width + 0.02, y + 0.29)
+            if left:
+                arrow_left(slide, x + width + (gap - 0.26) / 2, y + height / 2 - 0.07)
+            else:
+                arrow(slide, x + width + (gap - 0.26) / 2, y + height / 2 - 0.07)
+    return x0, width, gap
 
 
 def build():
@@ -192,7 +206,7 @@ def build():
         12.20,
         0.92,
         "MFU = 模型 FLOP / (设备数 × 单设备峰值算力 × 一步时间)\n"
-        "一步时间 = 前向时间 + 后向时间 + 露出的通信 + 重算 + 空泡",
+        "一步时间 = 前向 + 后向 + 梯度同步 + 裁剪 + AdamW + 露出的通信 + 重算 + 空泡",
         16,
         True,
         INK,
@@ -206,11 +220,11 @@ def build():
         3.20,
         [
             ["项目", "进分子", "进分母", "原因"],
-            ["前向矩阵乘、注意力", "是", "是", "模型必须做的计算"],
+            ["前向矩阵乘、注意力、LM Head", "是", "是", "模型必须做的计算"],
             ["后向输入梯度、权重梯度", "是", "是", "训练必须做的计算"],
             ["重算", "否", "是", "同一段前向又做一遍，模型 FLOP 不增加"],
-            ["露出的通信", "否", "是", "搬运不产生模型 FLOP"],
-            ["专家不均、流水空泡", "否", "是", "卡在等待，没有计算"],
+            ["梯度同步、Dispatch、Combine", "否", "是", "搬运不产生模型 FLOP"],
+            ["裁剪、AdamW、空泡", "否", "是", "更新参数或等待，不增加模型 FLOP"],
         ],
         [3.30, 1.40, 1.40, 6.40],
         12,
@@ -218,133 +232,197 @@ def build():
     judgment(s1, "口径判断", "前向和后向的有效计算决定分子。重算、通信和等待只拉长一步，从而降低 MFU。")
 
     s2 = prs.slides.add_slide(blank)
-    chrome(s2, 2, [("前向按层往前算，", INK), ("每层都留下后向要用的结果", RED)], foot)
-    section(s2, 0.42, 0.78, "一层前向的主流程")
+    chrome(s2, 2, [("前向从数据 Batch 算到 Loss，", INK), ("Attention 和 MoE 按层重复", RED)], foot)
+    section(s2, 0.42, 0.76, "前向主流程")
     flow(
         s2,
         [
-            ("层输入", NAVY),
+            ("数据 Batch", NAVY),
+            ("Embedding", NAVY),
             ("Attention", TEAL),
-            ("残差", NAVY),
-            ("路由", RED),
-            ("Dispatch", RED),
-            ("专家 FFN", TEAL),
-            ("Combine", RED),
+            ("MoE", TEAL),
+            ("LM Head", TEAL),
+            ("Loss", NAVY),
         ],
-        1.16,
+        1.08,
+        width=1.72,
+        gap=0.34,
+        height=0.62,
+        size=13,
     )
+    text(s2, 0.42, 1.78, 12.50, 0.28, "中间的 Attention 和 MoE 按层重复。每一层先做 Attention，再做 MoE。", 12, False, MUTED)
+
+    section(s2, 0.42, 2.12, "一层内部再拆开")
+    rect(s2, 0.42, 2.46, 6.10, 1.18, TEAL_BG)
+    text(s2, 0.56, 2.54, 5.80, 0.26, "Attention", 13, True, TEAL)
+    text(s2, 0.56, 2.84, 5.80, 0.68, "QKV 投影 → 打分 → 加权求和 → 输出投影\n留下 Q、KV 和注意力结果，给后向算梯度", 12, False, INK)
+    rect(s2, 6.72, 2.46, 6.20, 1.18, TEAL_BG)
+    text(s2, 6.86, 2.54, 5.90, 0.26, "MoE", 13, True, TEAL)
+    text(s2, 6.86, 2.84, 5.90, 0.68, "路由 → Dispatch → 专家 FFN → Combine\n专家 FFN：gate、up、激活、down", 12, False, INK)
+
     table(
         s2,
         0.42,
-        2.12,
+        3.80,
         12.50,
-        3.95,
+        2.32,
         [
-            ["步骤", "算了什么", "留下什么给后向", "对 MFU"],
+            ["步骤", "算了什么", "交给后向", "对 MFU"],
+            ["Embedding", "按 token 查出向量", "token 编号", "查表，计算量小"],
             ["Attention", "投影、打分、加权求和", "Q、KV、注意力结果", "计入分子"],
-            ["路由", "每个 token 选哪些专家", "专家编号和权重", "计算量小，计入分子"],
-            ["Dispatch", "把 token 送到专家所在卡", "不产生新激活", "通信，只进分母"],
-            ["专家 FFN", "gate、up、激活、down", "g、u，或放不下时只留输入", "计入分子"],
-            ["Combine", "把专家输出送回并加权合并", "本层输出", "通信，只进分母"],
-            ["层输出", "残差相加，交给下一层", "下一层的输入", "计算量小，计入分子"],
+            ["MoE", "选专家并做专家矩阵乘", "路由、专家输入；g、u 或重算", "矩阵乘进分子，Dispatch/Combine 只进分母"],
+            ["LM Head", "隐状态投到词表", "隐状态和词表权重", "计入分子"],
+            ["Loss", "预测和标签的差距", "Loss 对 logits 的梯度", "计算量小"],
         ],
-        [1.70, 3.70, 4.30, 2.80],
-        12,
+        [1.70, 3.20, 4.00, 3.60],
+        11,
     )
-    judgment(s2, "前向判断", "前向的矩阵乘和注意力进入分子。Dispatch 和 Combine 不增加分子，只可能拉长分母。")
+    judgment(s2, "前向判断", "前向的矩阵乘、注意力和 LM Head 进入分子。Dispatch 和 Combine 不增加分子，只可能拉长分母。")
 
     s3 = prs.slides.add_slide(blank)
-    chrome(s3, 3, [("后向按层往回走，", INK), ("每个矩阵乘都要算两份梯度", RED)], foot)
-    section(s3, 0.42, 0.78, "一层后向的主流程")
+    chrome(s3, 3, [("后向从 Loss 回到 Embedding，", INK), ("再同步梯度并更新参数", RED)], foot)
+    section(s3, 0.42, 0.76, "后向主流程")
     flow(
         s3,
         [
-            ("输出梯度", NAVY),
-            ("Combine 反向", RED),
-            ("专家反向", TEAL),
-            ("Dispatch 反向", RED),
-            ("Attention 反向", TEAL),
-            ("输入梯度", NAVY),
+            ("Loss", NAVY),
+            ("LM Head\n反向", TEAL),
+            ("MoE 反向", TEAL),
+            ("Attention\n反向", TEAL),
+            ("Embedding\n梯度", NAVY),
         ],
-        1.16,
+        1.08,
+        width=2.05,
+        gap=0.40,
+        height=0.64,
+        size=13,
     )
+    text(s3, 0.42, 1.80, 12.50, 0.26, "MoE 和 Attention 从最后一层往第一层回走。每个矩阵乘都要算输入梯度和权重梯度。", 12, False, MUTED)
+
+    section(s3, 0.42, 2.12, "后向算完后的参数更新")
+    flow(
+        s3,
+        [
+            ("梯度同步", RED),
+            ("梯度裁剪", NAVY),
+            ("AdamW 更新", NAVY),
+            ("下一 Step", NAVY),
+        ],
+        2.44,
+        width=2.40,
+        gap=0.46,
+        height=0.56,
+        size=13,
+    )
+
     table(
         s3,
         0.42,
-        2.12,
+        3.20,
         12.50,
-        3.95,
+        2.92,
         [
             ["步骤", "算了什么", "需要前向留下什么", "对 MFU"],
-            ["Combine 反向", "把输出梯度送回专家卡", "路由权重", "通信，只进分母"],
-            ["专家反向", "down、激活、gate、up 的梯度", "专家输入，以及 g、u 或重算结果", "计入分子"],
-            ["重算 g、u", "若前向丢掉，先重做 gate、up", "专家输入", "不进分子，只进分母"],
-            ["Dispatch 反向", "把输入梯度送回 token 所在卡", "路由编号", "通信，只进分母"],
-            ["Attention 反向", "投影和注意力的输入梯度、权重梯度", "Q、KV、注意力结果", "计入分子"],
-            ["传到上一层", "本层输入梯度成为上一层输出梯度", "无", "计算量小，计入分子"],
+            ["LM Head 反向", "logits 梯度和词表权重梯度", "隐状态、词表权重", "计入分子"],
+            ["MoE 反向", "专家输入梯度和权重梯度；丢掉则先重算 g、u", "路由、专家输入、g、u", "梯度进分子，重算和反向通信只进分母"],
+            ["Attention 反向", "投影和注意力的两份梯度", "Q、KV、注意力结果", "计入分子"],
+            ["Embedding 梯度", "把梯度累加回被查到的向量", "token 编号", "计算量小"],
+            ["梯度同步", "各卡梯度对齐", "本地梯度", "通信，只进分母"],
+            ["裁剪和 AdamW", "限制梯度幅度，更新权重和优化器状态", "同步后的梯度", "不进模型 FLOP 分子"],
         ],
-        [2.05, 4.15, 3.70, 2.60],
-        12,
+        [2.05, 4.55, 3.15, 2.75],
+        11,
     )
-    judgment(s3, "后向判断", "后向矩阵乘进入分子，而且通常比前向更长。重算和反向通信只进入分母。")
+    judgment(s3, "后向判断", "后向矩阵乘进入分子。重算、反向通信、梯度同步和 AdamW 只进入分母。")
 
     s4 = prs.slides.add_slide(blank)
-    chrome(s4, 4, [("一层训练把前向和后向接成闭环，", INK), ("后向沿前向原路往回算", RED)], foot)
-    section(s4, 0.42, 0.76, "前向往前走，后向往回走")
-    text(s4, 0.42, 1.18, 0.70, 0.50, "前向", 12, True, TEAL, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-    text(s4, 0.42, 2.28, 0.70, 0.50, "后向", 12, True, RED, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    chrome(s4, 4, [("一步训练从 Batch 走到参数更新，", INK), ("前向、后向和更新接成一条链", RED)], foot)
 
-    cols = [
-        ("层输入", "输入梯度", NAVY, NAVY),
-        ("Attention", "Attention\n反向", TEAL, TEAL),
-        ("路由", "路由回传", TEAL, TEAL),
-        ("Dispatch", "Dispatch\n反向", RED, RED),
-        ("专家 FFN", "专家反向", TEAL, TEAL),
-        ("Combine", "Combine\n反向", RED, RED),
-        ("层输出", "输出梯度", NAVY, NAVY),
-    ]
-    width = 1.38
-    gap = 0.28
-    total = len(cols) * width + (len(cols) - 1) * gap
-    x0 = 1.18
-    for i, (fwd, bwd, fwd_color, bwd_color) in enumerate(cols):
-        x = x0 + i * (width + gap)
-        rect(s4, x, 1.12, width, 0.58, fwd_color)
-        text(s4, x + 0.03, 1.16, width - 0.06, 0.50, fwd, 11, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-        rect(s4, x, 2.24, width, 0.58, bwd_color)
-        text(s4, x + 0.03, 2.28, width - 0.06, 0.50, bwd, 11, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-        if i < len(cols) - 1:
-            arrow(s4, x + width + 0.01, 1.34)
-            arrow_left(s4, x + width + 0.01, 2.46)
-    last_x = x0 + (len(cols) - 1) * (width + gap)
-    arrow_down(s4, last_x + width / 2 - 0.07, 1.78)
-    text(s4, last_x - 0.72, 1.76, 0.64, 0.26, "损失", 11, True, MUTED, PP_ALIGN.RIGHT, MSO_ANCHOR.MIDDLE)
+    section(s4, 0.42, 0.72, "前向：数据 Batch → Embedding → Attention → MoE → LM Head → Loss")
+    flow(
+        s4,
+        [
+            ("数据 Batch", NAVY),
+            ("Embedding", NAVY),
+            ("Attention", TEAL),
+            ("MoE", TEAL),
+            ("LM Head", TEAL),
+            ("Loss", NAVY),
+        ],
+        0.98,
+        width=1.72,
+        gap=0.34,
+        height=0.46,
+        size=12,
+    )
+    rect(s4, 0.42, 1.52, 6.10, 0.58, TEAL_BG)
+    text(s4, 0.54, 1.56, 5.86, 0.50, "Attention 按层重复\nQKV 投影 → 打分 → 加权求和 → 输出投影", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
+    rect(s4, 6.72, 1.52, 6.20, 0.58, TEAL_BG)
+    text(s4, 6.84, 1.56, 5.96, 0.50, "MoE 按层重复\n路由 → Dispatch → 专家 FFN → Combine", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
+    arrow_down(s4, 6.58, 2.16)
+    text(s4, 6.80, 2.14, 2.80, 0.24, "Loss 梯度进入后向", 11, True, MUTED, anchor=MSO_ANCHOR.MIDDLE)
 
-    rect(s4, 1.18, 2.96, 0.22, 0.16, TEAL)
-    text(s4, 1.46, 2.92, 2.40, 0.24, "计入分子", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
-    rect(s4, 3.90, 2.96, 0.22, 0.16, RED)
-    text(s4, 4.18, 2.92, 2.80, 0.24, "通信，只进分母", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
-    rect(s4, 7.10, 2.96, 0.22, 0.16, NAVY)
-    text(s4, 7.38, 2.92, 3.20, 0.24, "一层的入口和出口", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
+    section(s4, 0.42, 2.42, "后向：Loss → LM Head → MoE / Attention 反向 → Embedding 梯度")
+    flow(
+        s4,
+        [
+            ("Loss", NAVY),
+            ("LM Head 反向", TEAL),
+            ("MoE 反向", TEAL),
+            ("Attention 反向", TEAL),
+            ("Embedding 梯度", NAVY),
+        ],
+        2.68,
+        width=2.05,
+        gap=0.40,
+        height=0.46,
+        size=12,
+    )
+    rect(s4, 0.42, 3.22, 6.10, 0.58, TEAL_BG)
+    text(s4, 0.54, 3.26, 5.86, 0.50, "MoE 反向，从最后一层回到第一层\nCombine 反向 → 专家两份梯度 → Dispatch 反向", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
+    rect(s4, 6.72, 3.22, 6.20, 0.58, TEAL_BG)
+    text(s4, 6.84, 3.26, 5.96, 0.50, "Attention 反向\n输出投影反向 → 打分反向 → QKV 反向", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
+    arrow_down(s4, 6.58, 3.86)
+    text(s4, 6.80, 3.84, 3.20, 0.24, "各参数梯度已经算出", 11, True, MUTED, anchor=MSO_ANCHOR.MIDDLE)
+
+    section(s4, 0.42, 4.12, "更新：梯度同步 → 裁剪 → AdamW 更新 → 下一 Step")
+    flow(
+        s4,
+        [
+            ("梯度同步", RED),
+            ("梯度裁剪", NAVY),
+            ("AdamW 更新", NAVY),
+            ("下一 Step", NAVY),
+        ],
+        4.38,
+        width=2.40,
+        gap=0.46,
+        height=0.46,
+        size=13,
+    )
+
+    rect(s4, 0.42, 4.98, 0.22, 0.16, TEAL)
+    text(s4, 0.70, 4.94, 2.20, 0.24, "计入分子", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
+    rect(s4, 3.00, 4.98, 0.22, 0.16, RED)
+    text(s4, 3.28, 4.94, 2.60, 0.24, "通信，只进分母", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
+    rect(s4, 6.00, 4.98, 0.22, 0.16, NAVY)
+    text(s4, 6.28, 4.94, 5.40, 0.24, "数据、查表、损失、裁剪和参数更新", 11, False, INK, anchor=MSO_ANCHOR.MIDDLE)
 
     table(
         s4,
         0.42,
-        3.26,
+        5.26,
         12.50,
-        2.92,
+        0.92,
         [
-            ["环节", "前向做什么", "交给后向", "后向做什么", "对 MFU"],
-            ["Attention", "投影、打分、加权求和", "Q、KV、注意力结果", "算输入梯度和权重梯度", "前后都进分子"],
-            ["路由", "为每个 token 选专家", "专家编号和权重", "按同一路由回传梯度", "计算小，进分子"],
-            ["Dispatch", "把 token 送到专家卡", "路由编号", "把输入梯度送回", "通信，只进分母"],
-            ["专家 FFN", "gate、up、激活、down", "输入；g、u 或重算", "两份梯度；丢掉则先重算", "梯度进分子，重算只进分母"],
-            ["Combine", "送回并加权合并", "路由权重、本层输出", "把输出梯度送回专家卡", "通信，只进分母"],
+            ["阶段", "这一步做什么", "对 MFU"],
+            ["前向和后向", "模型计算，后向每个矩阵乘算输入梯度和权重梯度", "矩阵乘、注意力、LM Head 进分子"],
+            ["更新", "梯度同步、裁剪、AdamW，然后进入下一 Step", "同步、裁剪、AdamW 只进分母"],
         ],
-        [1.55, 2.70, 2.55, 3.15, 2.55],
+        [1.70, 6.40, 4.40],
         11,
     )
-    judgment(s4, "闭环判断", "前向留下激活和路由，后向沿同一条路算梯度。矩阵乘和注意力进分子，通信和重算只拉长一步。")
+    judgment(s4, "一步判断", "分子来自前向和后向的模型计算。通信、重算、裁剪和 AdamW 只拉长这一步。")
 
     s5 = prs.slides.add_slide(blank)
     chrome(s5, 5, [("一次矩阵乘，训练要算三遍，", INK), ("MFU 的分子按这三遍计", RED)], foot)
@@ -374,13 +452,13 @@ def build():
         1.75,
         "前向一份 + 后向两份 = 3 × 前向 FLOP\n"
         "稠密层按 6 × 参数量 × token 数估算，因为一次乘法按 2 次浮点运算计。\n"
-        "MoE 只统计本 token 激活的专家。注意力按实际执行的点积和加权求和计入。\n"
-        "重算若发生，只重复前向那一份，不把这份额外计算加进分子。",
+        "MoE 只统计本 token 激活的专家。注意力和 LM Head 按实际矩阵乘计入。\n"
+        "重算、梯度同步、裁剪和 AdamW 不把额外计算加进分子。",
         15,
         False,
         INK,
     )
-    judgment(s5, "计量判断", "分子是前向一份加后向两份。分母是做完这些计算、通信和等待所花的一步时间。")
+    judgment(s5, "计量判断", "分子是前向一份加后向两份。分母是做完计算、通信、更新和等待所花的一步时间。")
 
     prs.save(OUT)
     print(OUT)

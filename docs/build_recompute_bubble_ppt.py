@@ -122,73 +122,73 @@ def build():
     foot = "抽象原理  |  重计算用计算换存储  |  专家不均用最慢卡定义一步"
 
     s1 = prs.slides.add_slide(prs.slide_layouts[6])
-    chrome(s1, 1, [("丢掉的是归一化和残差，", INK), ("重算的是它们的前向", RED)], foot)
-    section(s1, 0.42, 0.80, "一层里，哪些激活丢掉，哪些留下")
+    chrome(s1, 1, [("前向激活超过 HBM 就丢掉，", INK), ("反向先重算再算梯度", RED)], foot)
 
-    pipe = [
-        ("层输入\nmHC 残差", RED, "丢掉"),
-        ("Attention\nRMSNorm", RED, "丢掉"),
-        ("投影、压缩\nindexer、注意力", TEAL, "留下"),
-        ("MoE\nRMSNorm", RED, "丢掉"),
-        ("专家\ng、u、h", TEAL, "留下"),
-        ("HBM 放不下\n时的 g、u", RED, "改重算"),
+    section(s1, 0.42, 0.78, "前向")
+    fwd = [
+        (0.42, NAVY, "算出激活 XX"),
+        (3.55, RED, "XX 超过 HBM"),
+        (6.68, RED, "丢掉 XX"),
+        (9.81, TEAL, "只留检查点"),
     ]
-    for i, (label, color, tag) in enumerate(pipe):
-        x = 0.42 + i * 2.12
-        rect(s1, x, 1.16, 1.95, 0.78, color)
-        text(s1, x + 0.04, 1.20, 1.87, 0.52, label, 11, True, WHITE, PP_ALIGN.CENTER)
-        text(s1, x, 1.96, 1.95, 0.24, tag, 11, True, color, PP_ALIGN.CENTER)
-        if i < 5:
-            arrow(s1, x + 1.96, 1.46)
+    for i, (x, color, label) in enumerate(fwd):
+        rect(s1, x, 1.12, 2.55, 0.70, color)
+        text(s1, x, 1.28, 2.55, 0.38, label, 16, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        if i < 3:
+            arrow(s1, x + 2.62, 1.38)
 
-    section(s1, 0.42, 2.32, "丢掉之后，反向重算什么")
-    section(s1, 6.95, 2.32, "留下之后，反向直接用什么", 5.8)
-    rect(s1, 0.42, 2.66, 6.20, 2.35, PALE)
+    down = s1.shapes.add_shape(MSO_SHAPE.DOWN_ARROW, Inches(10.85), Inches(1.92), Inches(0.22), Inches(0.36))
+    down.fill.solid()
+    down.fill.fore_color.rgb = rgb(RED)
+    down.line.fill.background()
+
+    section(s1, 0.42, 2.28, "反向")
+    bwd = [
+        (0.42, NAVY, "反向需要 XX"),
+        (3.55, RED, "重算 XX"),
+        (6.68, NAVY, "用 XX 算梯度"),
+        (9.81, TEAL, "梯度交给优化器"),
+    ]
+    for i, (x, color, label) in enumerate(bwd):
+        rect(s1, x, 2.62, 2.55, 0.70, color)
+        text(s1, x, 2.78, 2.55, 0.38, label, 16, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        if i < 3:
+            arrow(s1, x + 2.62, 2.88)
+
+    section(s1, 0.42, 3.52, "XX 默认是什么")
+    rect(s1, 0.42, 3.86, 6.20, 2.20, PALE)
+    text(s1, 0.56, 3.96, 5.95, 0.28, "丢掉，反向重算", 14, True, RED)
     text(
         s1,
         0.56,
-        2.76,
+        4.30,
         5.95,
-        2.15,
+        1.60,
         "层输入、mHC 四路残差\n"
-        "重算：残差混合和 Sinkhorn\n"
-        "Attention 前、MoE 前的 RMSNorm 输入\n"
-        "重算：均值、方差和归一化\n"
-        "这些重放都是逐元素，不算矩阵乘",
-        13,
-        False,
-        INK,
-    )
-    rect(s1, 6.95, 2.66, 5.95, 2.35, TEAL_BG)
-    text(
-        s1,
-        7.10,
-        2.76,
-        5.65,
-        2.15,
-        "Q、KV、O 的投影输出\n"
-        "压缩 KV、indexer key、TopK、LSE\n"
-        "专家 gate、up 的输出 g、u\n"
-        "以及由 g、u 得到的 h\n"
-        "反向用这些结果算梯度，不再重做乘法",
-        13,
-        False,
-        INK,
-    )
-    text(
-        s1,
-        0.42,
-        5.12,
-        12.48,
-        0.95,
-        "省下的存储 = 丢掉的激活字节 × 同时存活的层数\n"
-        "多出来的时间 = 重放这些前向的 FLOP / 有效算力\n"
-        "模型 FLOP 不增加。g、u 只有在 HBM 放不下时才从“留下”改成“重算”。",
+        "Attention 前的 RMSNorm 输入\n"
+        "MoE 前的 RMSNorm 输入\n"
+        "重算内容：残差混合、Sinkhorn、归一化",
         14,
         False,
         INK,
     )
-    judgment(s1, "原理判断", "重计算丢掉的是便宜激活，重放的是产生这些激活的前向。矩阵乘输出默认不丢。")
+    rect(s1, 6.85, 3.86, 6.05, 2.20, TEAL_BG)
+    text(s1, 7.00, 3.96, 5.75, 0.28, "留下，反向直接用", 14, True, TEAL)
+    text(
+        s1,
+        7.00,
+        4.30,
+        5.75,
+        1.60,
+        "Q、KV、O 投影输出\n"
+        "压缩 KV、indexer key、TopK、LSE\n"
+        "专家输出 g、u，以及 h\n"
+        "只有 g、u 超过 HBM 时，才改成丢掉再重算",
+        14,
+        False,
+        INK,
+    )
+    judgment(s1, "原理判断", "前向丢掉 XX，是因为 XX 超过 HBM。反向先把 XX 重算出来，再用它计算梯度。")
 
     s2 = prs.slides.add_slide(prs.slide_layouts[6])
     chrome(s2, 2, [("最忙的卡没算完，", INK), ("前后的通信和下一层都在等", RED)], foot)

@@ -91,6 +91,37 @@ def section(slide, x, y, title, width=6.2):
     text(slide, x + 0.12, y - 0.04, width, 0.28, title, 14, True, INK)
 
 
+def set_cell(cell, value, size, bold, color, fill):
+    cell.text = ""
+    cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+    cell.fill.solid()
+    cell.fill.fore_color.rgb = rgb(fill)
+    cell.margin_left = Emu(50000)
+    cell.margin_right = Emu(40000)
+    cell.margin_top = Emu(20000)
+    cell.margin_bottom = Emu(20000)
+    frame = cell.text_frame
+    frame.word_wrap = True
+    for i, line in enumerate(str(value).split("\n")):
+        p = frame.paragraphs[0] if i == 0 else frame.add_paragraph()
+        run = p.add_run()
+        run.text = line
+        set_font(run, size, bold, color)
+
+
+def table(slide, x, y, w, h, rows, widths, size=11):
+    shape = slide.shapes.add_table(len(rows), len(rows[0]), Inches(x), Inches(y), Inches(w), Inches(h))
+    tbl = shape.table
+    for i, width in enumerate(widths):
+        tbl.columns[i].width = Inches(width)
+    for r, row in enumerate(rows):
+        for c, value in enumerate(row):
+            header = r == 0
+            fill = (RED if c == 0 else NAVY) if header else (WHITE if r % 2 else ZEBRA)
+            set_cell(tbl.cell(r, c), value, size, header or c == 0, WHITE if header else INK, fill)
+    return shape
+
+
 def judgment(slide, label, sentence):
     rect(slide, 0.42, 6.28, 12.50, 0.52, PALE)
     rect(slide, 0.42, 6.28, 0.06, 0.52, RED)
@@ -122,36 +153,41 @@ def build():
     foot = "抽象原理  |  重计算用计算换存储  |  专家不均用最慢卡定义一步"
 
     s1 = prs.slides.add_slide(prs.slide_layouts[6])
-    chrome(s1, 1, [("XX 超过 HBM 就丢掉，", INK), ("反向重算 XX 再算梯度", RED)], foot)
+    chrome(s1, 1, [("前向算出激活给本层用，", INK), ("超过 HBM 才丢掉，反向再重算", RED)], foot)
 
-    section(s1, 0.42, 0.82, "前向")
-    fwd = [(0.42, NAVY, "算出 XX"), (4.55, RED, "XX 超过 HBM"), (8.68, RED, "丢掉 XX")]
+    section(s1, 0.42, 0.78, "前向")
+    fwd = [(0.42, NAVY, "算出激活"), (3.55, TEAL, "本层接着用"), (6.68, RED, "超过 HBM"), (9.81, RED, "丢掉")]
     for i, (x, color, label) in enumerate(fwd):
-        rect(s1, x, 1.18, 3.35, 0.78, color)
-        text(s1, x, 1.36, 3.35, 0.42, label, 18, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-        if i < 2:
-            arrow(s1, x + 3.48, 1.48)
+        rect(s1, x, 1.10, 2.55, 0.58, color)
+        text(s1, x, 1.20, 2.55, 0.38, label, 15, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        if i < 3:
+            arrow(s1, x + 2.62, 1.30)
 
-    section(s1, 0.42, 2.18, "反向")
-    bwd = [(0.42, RED, "重算 XX"), (4.55, NAVY, "用 XX 算梯度")]
+    section(s1, 0.42, 1.82, "反向")
+    bwd = [(0.42, RED, "重算同一份激活"), (4.55, NAVY, "用它计算梯度")]
     for i, (x, color, label) in enumerate(bwd):
-        rect(s1, x, 2.54, 3.35, 0.78, color)
-        text(s1, x, 2.72, 3.35, 0.42, label, 18, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        rect(s1, x, 2.14, 3.35, 0.58, color)
+        text(s1, x, 2.24, 3.35, 0.38, label, 15, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
         if i < 1:
-            arrow(s1, x + 3.48, 2.84)
+            arrow(s1, x + 3.48, 2.34)
 
-    section(s1, 0.42, 3.56, "XX 分三类")
-    cats = [
-        (0.42, "残差", "层输入\nmHC 四路残差", "反向重算残差混合"),
-        (4.55, "归一化", "Attention 前输入\nMoE 前输入", "反向重算 RMSNorm"),
-        (8.68, "放不下才算", "专家 g、u", "默认留下\n超过 HBM 才重算"),
-    ]
-    for x, title, body, note in cats:
-        rect(s1, x, 3.92, 3.85, 2.10, PALE if title != "放不下才算" else TEAL_BG)
-        text(s1, x + 0.16, 4.04, 3.55, 0.32, title, 16, True, RED if title != "放不下才算" else TEAL)
-        text(s1, x + 0.16, 4.42, 3.55, 0.70, body, 15, True, INK)
-        text(s1, x + 0.16, 5.18, 3.55, 0.64, note, 13, False, MUTED)
-    judgment(s1, "原理判断", "前向丢掉的 XX 是残差和归一化输入。反向先重算这三类，再计算梯度。")
+    section(s1, 0.42, 2.88, "三类激活分别算什么、用于什么、何时丢掉、反向重算什么")
+    table(
+        s1,
+        0.42,
+        3.22,
+        12.50,
+        2.90,
+        [
+            ["类别", "前向算了什么", "前向用于什么", "什么时候丢掉", "反向重算什么", "反向用于什么"],
+            ["残差", "层输入\nmHC 四路残差", "作为本层\nAttention 的输入", "本层用完\n且超过 HBM", "层输入\n和残差混合", "算层输入梯度"],
+            ["归一化", "RMSNorm 输出", "作为投影或\n专家 GEMM 输入", "该 GEMM 用完\n且超过 HBM", "同一份\nRMSNorm 输出", "算归一化\n输入的梯度"],
+            ["专家 g、u", "gate、up\n两次矩阵乘", "算 h，再做\ndown 投影", "默认不丢\n超过 HBM 才丢", "gate、up\n两次矩阵乘", "算 g、u 梯度\n和权重梯度"],
+        ],
+        [1.35, 2.15, 2.15, 2.15, 2.25, 2.45],
+        11,
+    )
+    judgment(s1, "原理判断", "前向结果先给本层下一步用。用完且超过 HBM 才丢掉。反向重算的是同一份结果，用来计算梯度。")
 
     s2 = prs.slides.add_slide(prs.slide_layouts[6])
     chrome(s2, 2, [("最忙的卡没算完，", INK), ("前后的通信和下一层都在等", RED)], foot)

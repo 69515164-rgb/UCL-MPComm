@@ -122,96 +122,133 @@ def build():
     foot = "抽象原理  |  重计算用计算换存储  |  专家不均用最慢卡定义一步"
 
     s1 = prs.slides.add_slide(prs.slide_layouts[6])
-    chrome(s1, 1, [("反向要用前向结果，", INK), ("放不下就丢掉再算", RED)], foot)
-    section(s1, 0.42, 0.82, "留下：占存储，反向直接读")
-    section(s1, 6.95, 0.82, "重算：释放存储，反向重放前向", 5.9)
+    chrome(s1, 1, [("丢掉的是归一化和残差，", INK), ("重算的是它们的前向", RED)], foot)
+    section(s1, 0.42, 0.80, "一层里，哪些激活丢掉，哪些留下")
 
-    steps_keep = [("前向", NAVY), ("激活留在 HBM", TEAL), ("反向直接读取", NAVY)]
-    steps_redo = [("1  前向", NAVY), ("2  激活释放", RED), ("3  重放前向", RED), ("4  再算梯度", NAVY)]
-    for i, (label, color) in enumerate(steps_keep):
-        x = 0.42 + i * 2.05
-        rect(s1, x, 1.28, 1.72, 0.72, color)
-        text(s1, x, 1.46, 1.72, 0.36, label, 15, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-        if i < 2:
-            arrow(s1, x + 1.74, 1.56)
-    for i, (label, color) in enumerate(steps_redo):
-        x = 6.95 + (i % 2) * 2.95
-        y = 1.28 + (i // 2) * 0.95
-        rect(s1, x, y, 2.55, 0.72, color)
-        text(s1, x, y + 0.16, 2.55, 0.40, label, 15, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    pipe = [
+        ("层输入\nmHC 残差", RED, "丢掉"),
+        ("Attention\nRMSNorm", RED, "丢掉"),
+        ("投影、压缩\nindexer、注意力", TEAL, "留下"),
+        ("MoE\nRMSNorm", RED, "丢掉"),
+        ("专家\ng、u、h", TEAL, "留下"),
+        ("HBM 放不下\n时的 g、u", RED, "改重算"),
+    ]
+    for i, (label, color, tag) in enumerate(pipe):
+        x = 0.42 + i * 2.12
+        rect(s1, x, 1.16, 1.95, 0.78, color)
+        text(s1, x + 0.04, 1.20, 1.87, 0.52, label, 11, True, WHITE, PP_ALIGN.CENTER)
+        text(s1, x, 1.96, 1.95, 0.24, tag, 11, True, color, PP_ALIGN.CENTER)
+        if i < 5:
+            arrow(s1, x + 1.96, 1.46)
 
-    rect(s1, 0.42, 2.55, 6.15, 1.55, ZEBRA)
-    text(s1, 0.58, 2.68, 5.85, 0.28, "留下的代价", 14, True, TEAL)
-    text(s1, 0.58, 3.02, 5.85, 0.90, "存储 = 激活字节 × 要活过的层数\n反向时间 = 梯度计算时间", 14, False, INK)
-    rect(s1, 6.95, 3.28, 5.95, 0.82, PALE)
-    text(s1, 7.10, 3.38, 5.65, 0.62, "重算时间 = 重放前向的 FLOP / 有效算力\n一步变长，模型 FLOP 不增加", 14, False, INK)
-
-    rect(s1, 0.42, 4.30, 12.48, 1.78, ZEBRA)
-    text(s1, 0.58, 4.40, 12.16, 0.30, "什么时候重算", 14, True, RED)
+    section(s1, 0.42, 2.32, "丢掉之后，反向重算什么")
+    section(s1, 6.95, 2.32, "留下之后，反向直接用什么", 5.8)
+    rect(s1, 0.42, 2.66, 6.20, 2.35, PALE)
     text(
         s1,
-        0.58,
-        4.76,
+        0.56,
+        2.76,
+        5.95,
+        2.15,
+        "层输入、mHC 四路残差\n"
+        "重算：残差混合和 Sinkhorn\n"
+        "Attention 前、MoE 前的 RMSNorm 输入\n"
+        "重算：均值、方差和归一化\n"
+        "这些重放都是逐元素，不算矩阵乘",
+        13,
+        False,
+        INK,
+    )
+    rect(s1, 6.95, 2.66, 5.95, 2.35, TEAL_BG)
+    text(
+        s1,
+        7.10,
+        2.76,
+        5.65,
+        2.15,
+        "Q、KV、O 的投影输出\n"
+        "压缩 KV、indexer key、TopK、LSE\n"
+        "专家 gate、up 的输出 g、u\n"
+        "以及由 g、u 得到的 h\n"
+        "反向用这些结果算梯度，不再重做乘法",
+        13,
+        False,
+        INK,
+    )
+    text(
+        s1,
+        0.42,
+        5.12,
         12.48,
-        1.25,
-        "归一化、残差：字节多，重放只有逐元素运算，默认丢掉再算。\n"
-        "矩阵乘的输出：重放要再做整次乘法，默认留下。\n"
-        "HBM 放不下矩阵乘输出时，才把这部分改成重算；放得下就留在卡上。",
-        15,
-        False,
-        INK,
-    )
-    judgment(s1, "原理判断", "重计算不是少算，是把本来只算一次的前向，在反向又算一次，用来换掉激活占用的存储。")
-
-    s2 = prs.slides.add_slide(prs.slide_layouts[6])
-    chrome(s2, 2, [("专家接到的 token 不齐，", INK), ("空闲卡要等最忙的卡", RED)], foot)
-    section(s2, 0.42, 0.82, "同一步里，三张卡的专家计算")
-
-    cards = [("卡 A", 2.55, "少"), ("卡 B", 3.55, "中"), ("卡 C", 4.55, "多")]
-    base_y = 5.55
-    for i, (name, height, load) in enumerate(cards):
-        x = 0.70 + i * 1.55
-        rect(s2, x, base_y - height, 1.15, height, NAVY if i < 2 else RED)
-        text(s2, x, base_y - height + 0.12, 1.15, 0.30, load, 13, True, WHITE, PP_ALIGN.CENTER)
-        if i < 2:
-            gap = 4.55 - height
-            rect(s2, x, base_y - 4.55, 1.15, gap, "F3D6D4")
-            text(s2, x, base_y - 4.55 + 0.08, 1.15, 0.28, "气泡", 12, True, RED, PP_ALIGN.CENTER)
-        text(s2, x, 5.62, 1.15, 0.28, name, 13, True, INK, PP_ALIGN.CENTER)
-
-    rect(s2, 5.35, 1.15, 0.012, 4.55, LINE)
-    section(s2, 5.60, 0.82, "一步时间和气泡", 6.5)
-    text(
-        s2,
-        5.60,
-        1.25,
-        7.20,
-        2.35,
-        "一步时间 = max(各卡专家时间)\n"
-        "本卡气泡 = 一步时间 − 本卡专家时间\n"
-        "\n"
-        "卡 C 还在算时，卡 A、卡 B 已经算完。\n"
-        "它们不能进入下一步，空等就是气泡。",
-        16,
-        False,
-        INK,
-    )
-    rect(s2, 5.60, 3.75, 7.20, 1.85, ZEBRA)
-    text(s2, 5.76, 3.88, 6.90, 0.30, "不均从哪里来", 14, True, RED)
-    text(
-        s2,
-        5.76,
-        4.24,
-        6.90,
-        1.20,
-        "每个 token 只进少数专家。长序列里相邻 token 的选择往往相近，\n"
-        "token 会堆到少数专家上。专家并行后，这些专家落在少数卡上，\n"
-        "这几张卡的计算和 All-to-All 一起变长。",
+        0.95,
+        "省下的存储 = 丢掉的激活字节 × 同时存活的层数\n"
+        "多出来的时间 = 重放这些前向的 FLOP / 有效算力\n"
+        "模型 FLOP 不增加。g、u 只有在 HBM 放不下时才从“留下”改成“重算”。",
         14,
         False,
         INK,
     )
-    judgment(s2, "气泡判断", "气泡在路由之后就已经定了。要在选专家时把 token 摊开，计算开始后再补，补不回已经空等的时间。")
+    judgment(s1, "原理判断", "重计算丢掉的是便宜激活，重放的是产生这些激活的前向。矩阵乘输出默认不丢。")
+
+    s2 = prs.slides.add_slide(prs.slide_layouts[6])
+    chrome(s2, 2, [("最忙的卡没算完，", INK), ("前后的通信和下一层都在等", RED)], foot)
+    section(s2, 0.42, 0.78, "一层 MoE：不均把气泡传到 Dispatch、计算和 Combine")
+
+    headers = [(1.55, "路由"), (3.10, "Dispatch"), (5.23, "专家计算"), (9.45, "Combine"), (11.15, "下一层")]
+    for x, name in headers:
+        text(s2, x, 1.12, 1.70, 0.24, name, 12, True, MUTED, PP_ALIGN.CENTER)
+
+    rows = [
+        ("卡 A  少", 1.42, 1.15, 1.55, TEAL),
+        ("卡 B  中", 2.22, 1.55, 2.35, NAVY),
+        ("卡 C  多", 3.02, 2.05, 3.35, RED),
+    ]
+    for name, y, disp, gemm, color in rows:
+        text(s2, 0.42, y + 0.12, 1.10, 0.40, name, 12, True, INK, anchor=MSO_ANCHOR.MIDDLE)
+        rect(s2, 1.55, y, 1.40, 0.58, NAVY)
+        text(s2, 1.55, y + 0.12, 1.40, 0.34, "选专家", 12, True, WHITE, PP_ALIGN.CENTER)
+        rect(s2, 3.10, y, disp, 0.58, color)
+        text(s2, 3.10, y + 0.12, disp, 0.34, "收 token", 12, True, WHITE, PP_ALIGN.CENTER)
+        rect(s2, 3.10 + disp + 0.08, y, gemm, 0.58, color)
+        text(s2, 3.10 + disp + 0.08, y + 0.12, gemm, 0.34, "专家 GEMM", 12, True, WHITE, PP_ALIGN.CENTER)
+        wait_x = 3.10 + disp + 0.08 + gemm + 0.08
+        wait_w = 9.35 - wait_x
+        if wait_w > 0.15:
+            rect(s2, wait_x, y, wait_w, 0.58, "F3D6D4")
+            if wait_w >= 0.85:
+                text(s2, wait_x, y + 0.12, wait_w, 0.34, "气泡", 12, True, RED, PP_ALIGN.CENTER)
+        rect(s2, 9.45, y, 1.55, 0.58, NAVY)
+        text(s2, 9.45, y + 0.12, 1.55, 0.34, "等结果", 12, True, WHITE, PP_ALIGN.CENTER)
+        rect(s2, 11.15, y, 1.70, 0.58, NAVY)
+        text(s2, 11.15, y + 0.12, 1.70, 0.34, "才能开始", 12, True, WHITE, PP_ALIGN.CENTER)
+
+    text(
+        s2,
+        0.42,
+        3.78,
+        12.48,
+        0.70,
+        "Combine 是集合通信：卡 A 的专家计算先结束，也要等卡 C 算完，结果才能送回去。\n"
+        "下一层的路由和 Dispatch 要等 Combine 返回。卡 C 拖住的不只是自己，还有另外两张卡的下一步。",
+        14,
+        False,
+        INK,
+    )
+    text(
+        s2,
+        0.42,
+        4.55,
+        12.48,
+        1.50,
+        "本卡专家时间 = 本卡接到的 token 数 × 每个 token 的专家 FLOP / 有效算力\n"
+        "本层时间 = max(各卡专家时间)，Combine 在这个时刻才能齐\n"
+        "本卡气泡 = 本层时间 − 本卡专家时间\n"
+        "Dispatch 也不齐：热卡收的 token 更多，收数本身就更长，气泡从计算前就开始。",
+        14,
+        False,
+        INK,
+    )
+    judgment(s2, "气泡判断", "不均先拉长热卡的 Dispatch 和专家计算，再让 Combine 和下一层一起等。空等发生在最忙的卡结束之前。")
 
     prs.save(OUT)
     print(OUT)

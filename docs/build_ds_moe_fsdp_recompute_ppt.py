@@ -36,7 +36,9 @@ HBM = 384e9
 HBM_BW = 38.4e12
 BW_IN = 4e12 * 0.90
 BW_OUT = 200e9 * 0.80
-ETA_GEMM, ETA_ATTN = 0.55, 0.40
+ETA_GEMM = 0.80
+ETA_CSA = 0.5491
+ETA_HCA = 0.7139
 B = 2
 
 T = S // CP
@@ -126,12 +128,16 @@ def tg(flops):
     return flops / (PEAK * ETA_GEMM)
 
 
-def ta(flops):
-    return flops / (PEAK * ETA_ATTN)
+def tcsa(flops):
+    return flops / (PEAK * ETA_CSA)
 
 
-T_CSA = tg(ATTN_CSA) + ta(FWD_IDX_SCORE + FWD_CSA_CORE)
-T_HCA = tg(ATTN_HCA) + ta(FWD_HCA_CORE)
+def thca(flops):
+    return flops / (PEAK * ETA_HCA)
+
+
+T_CSA = tg(ATTN_CSA) + tcsa(FWD_IDX_SCORE + FWD_CSA_CORE)
+T_HCA = tg(ATTN_HCA) + thca(FWD_HCA_CORE)
 T_MOE = tg(MOE)
 FWD_TIME = N_CSA * (T_CSA + T_MOE) + N_HCA * (T_HCA + T_MOE) + tg(gemm(T, H, VOCAB))
 BWD_TIME = 2 * FWD_TIME
@@ -155,11 +161,11 @@ RS = P_LOCAL * 2
 EXPOSED = (P_LOCAL / L) * 2 / BW_OUT
 
 TIME_QUP = tg(L * gemm(T, Q_LORA, HEADS * HD))
-TIME_IDX = tg(N_CSA * FWD_IDX_PROJ) + ta(N_CSA * FWD_IDX_SCORE)
+TIME_IDX = tg(N_CSA * FWD_IDX_PROJ) + tcsa(N_CSA * FWD_IDX_SCORE)
 TIME_O = tg(L * FWD_O)
 TIME_MOE = tg(L * (FWD_SHARED + FWD_ROUTED))
-TIME_HCA = ta(N_HCA * FWD_HCA_CORE)
-TIME_CSA = ta(N_CSA * FWD_CSA_CORE)
+TIME_HCA = thca(N_HCA * FWD_HCA_CORE)
+TIME_CSA = tcsa(N_CSA * FWD_CSA_CORE)
 TIME_SEL = TIME_QUP + TIME_IDX + TIME_O
 TIME_FULL = FWD_TIME
 
@@ -307,7 +313,7 @@ def build():
         ["FSDP", "沿 DP=1024，跨超节点", "注意力和本卡 32 个专家都再切到 1024 个 DP 副本"],
         ["参数", f"全集群 {P_TOTAL/1e12:.2f} T；FSDP 前每卡 {P_LOCAL/1e9:.1f} B", f"分片后每卡 {P_LOCAL/DP/1e9:.3f} B"],
         ["训练状态", f"FP16 权重+梯度+动量约 {gb(STATE):.1f} GB", f"HBM 384 GB，留 24 GB 后激活额度 {gb(ROOM):.0f} GB"],
-        ["算力", "FP16 cube 3.6 PFLOPS，vector 180 TFLOPS", "HBM 访存 38.4 TB/s，大 GEMM 按算力估算"],
+        ["算力", "FP16 cube 3.6 PFLOPS，vector 180 TFLOPS", "GEMM 80%，CSA 54.91%，HCA 71.39%"],
     ]
     table(s, 0.32, 0.70, 12.7, 4.70, rows, [1.6, 5.3, 5.8], 11)
     text(s, 0.38, 5.55, 12.55, 1.35,
@@ -432,7 +438,7 @@ def build():
         ["EP 与超节点", "1024 卡内 8 个 EP=128 组", "EP 组只交换本组 token，不跨超节点"],
         ["节点内带宽", "4 TB/s，效率 90%，争抢时均分", "本文 CP 与 EP 争抢时按各 1.8 TB/s"],
         ["节点间带宽", "200 GB/s，效率 80%，即 160 GB/s", "FSDP 汇聚和梯度同步都走这条"],
-        ["算力效率", "GEMM 55%，注意力 40%", "效率变化会同时改变 step 和掩盖带宽"],
+        ["算力效率", "GEMM 80%，CSA 54.91%，HCA 71.39%", "Indexer 打分和 CSA 核心注意力按 CSA 效率；HCA 核心注意力按 HCA 效率"],
         ["H2D / DRAM", "题目未给峰值和容量", "只给出所需带宽和热卡卸载容量"],
         ["TP / PP", "未给，按 TP=1、PP=1", "加 PP 后常驻激活和卸载量下降"],
     ]

@@ -124,23 +124,66 @@ ATTN_HCA = FWD_Q + FWD_WKV + FWD_O + FWD_COMP_HCA
 MOE = FWD_ROUTER + FWD_SHARED + FWD_ROUTED
 
 
-def tg(flops):
-    return flops / (PEAK * ETA_GEMM)
+def gemm_bytes(tokens, inn, out):
+    return (tokens * inn + inn * out + tokens * out) * B
 
 
-def tcsa(flops):
-    return flops / (PEAK * ETA_CSA)
+def avail_hbm(comm_bw):
+    return max(HBM_BW - comm_bw, 1.0)
 
 
-def thca(flops):
-    return flops / (PEAK * ETA_HCA)
+def bound(flops, eta, nbytes, comm_bw):
+    return max(flops / (PEAK * eta), nbytes / avail_hbm(comm_bw))
 
 
-T_CSA = tg(ATTN_CSA) + tcsa(FWD_IDX_SCORE + FWD_CSA_CORE)
-T_HCA = tg(ATTN_HCA) + thca(FWD_HCA_CORE)
-T_MOE = tg(MOE)
-FWD_TIME = N_CSA * (T_CSA + T_MOE) + N_HCA * (T_HCA + T_MOE) + tg(gemm(T, H, VOCAB))
-BWD_TIME = 2 * FWD_TIME
+# First-pass layer time, used only to size the H2D/D2H bandwidth that overlaps compute.
+LAYER_GUESS = (
+    N_CSA * ((ATTN_CSA / (PEAK * ETA_GEMM)) + ((FWD_IDX_SCORE + FWD_CSA_CORE) / (PEAK * ETA_CSA)) + MOE / (PEAK * ETA_GEMM))
+    + N_HCA * ((ATTN_HCA / (PEAK * ETA_GEMM)) + (FWD_HCA_CORE / (PEAK * ETA_HCA)) + MOE / (PEAK * ETA_GEMM))
+) / L
+D2H_GUESS = RT_IN / LAYER_GUESS
+H2D_GUESS = RT_IN / (2 * LAYER_GUESS)
+
+# Attention overlaps previous-layer D2H and the FSDP all-gather. MoE overlaps EP D2D and D2H.
+COMM_ATTN = D2H_GUESS + BW_OUT
+COMM_MOE = BW_IN + D2H_GUESS
+COMM_BWD_ATTN = H2D_GUESS + BW_OUT
+COMM_BWD_MOE = BW_IN + H2D_GUESS
+
+BYTES_CSA_GEMM = (
+    gemm_bytes(T, H, Q_LORA) + gemm_bytes(T, Q_LORA, HEADS * HD) + gemm_bytes(T, H, HD)
+    + gemm_bytes(T, HEADS * HD, O_LORA) + gemm_bytes(T, O_GROUPS * O_LORA, H)
+    + 2 * gemm_bytes(T, H, 2 * HD) + gemm_bytes(T, Q_LORA, IDX_H * IDX_D)
+    + gemm_bytes(T, H, IDX_H) + 2 * gemm_bytes(T, H, 2 * IDX_D)
+)
+BYTES_HCA_GEMM = (
+    gemm_bytes(T, H, Q_LORA) + gemm_bytes(T, Q_LORA, HEADS * HD) + gemm_bytes(T, H, HD)
+    + gemm_bytes(T, HEADS * HD, O_LORA) + gemm_bytes(T, O_GROUPS * O_LORA, H)
+    + 2 * gemm_bytes(T, H, HD)
+)
+BYTES_IDX = (T * IDX_H * IDX_D + (S // 4) * IDX_D + T * ((S // 4) // 2)) * B
+BYTES_CSA_CORE = (T * HEADS * HD + T * (TOPK_IDX + WIN) * HD * 2 + T * HEADS * HD) * B
+BYTES_HCA_CORE = (T * HEADS * HD + (S // 128 + WIN) * HD * 2 + T * HEADS * HD) * B
+BYTES_MOE = (
+    gemm_bytes(T, H, E) + 3 * gemm_bytes(T, H, INTER)
+    + 3 * gemm_bytes(RT, H, INTER) + RT * INTER * 3 * B
+)
+BYTES_ELEM = 2 * T * H * 2 * B
+
+
+T_CSA = bound(ATTN_CSA, ETA_GEMM, BYTES_CSA_GEMM, COMM_ATTN) + bound(FWD_IDX_SCORE + FWD_CSA_CORE, ETA_CSA, BYTES_IDX + BYTES_CSA_CORE, COMM_ATTN)
+T_HCA = bound(ATTN_HCA, ETA_GEMM, BYTES_HCA_GEMM, COMM_ATTN) + bound(FWD_HCA_CORE, ETA_HCA, BYTES_HCA_CORE, COMM_ATTN)
+T_MOE = bound(MOE, ETA_GEMM, BYTES_MOE, COMM_MOE)
+T_ELEM = BYTES_ELEM / avail_hbm(COMM_ATTN)
+FWD_TIME = N_CSA * (T_CSA + T_MOE + T_ELEM) + N_HCA * (T_HCA + T_MOE + T_ELEM) + bound(gemm(T, H, VOCAB), ETA_GEMM, gemm_bytes(T, H, VOCAB), COMM_ATTN)
+# Backward uses the H2D overlap bandwidth.
+T_CSA_B = bound(ATTN_CSA, ETA_GEMM, BYTES_CSA_GEMM, COMM_BWD_ATTN) + bound(FWD_IDX_SCORE + FWD_CSA_CORE, ETA_CSA, BYTES_IDX + BYTES_CSA_CORE, COMM_BWD_ATTN)
+T_HCA_B = bound(ATTN_HCA, ETA_GEMM, BYTES_HCA_GEMM, COMM_BWD_ATTN) + bound(FWD_HCA_CORE, ETA_HCA, BYTES_HCA_CORE, COMM_BWD_ATTN)
+T_MOE_B = bound(MOE, ETA_GEMM, BYTES_MOE, COMM_BWD_MOE)
+BWD_TIME = 2 * (
+    N_CSA * (T_CSA_B + T_MOE_B + T_ELEM) + N_HCA * (T_HCA_B + T_MOE_B + T_ELEM)
+    + bound(gemm(T, H, VOCAB), ETA_GEMM, gemm_bytes(T, H, VOCAB), COMM_BWD_ATTN)
+)
 FWD_FLOPS = (
     N_CSA * (ATTN_CSA + FWD_IDX_SCORE + FWD_CSA_CORE + MOE)
     + N_HCA * (ATTN_HCA + FWD_HCA_CORE + MOE)
@@ -160,12 +203,15 @@ GATHER = GATHER_ATTN + GATHER_EXP + GATHER_SHARE
 RS = P_LOCAL * 2
 EXPOSED = (P_LOCAL / L) * 2 / BW_OUT
 
-TIME_QUP = tg(L * gemm(T, Q_LORA, HEADS * HD))
-TIME_IDX = tg(N_CSA * FWD_IDX_PROJ) + tcsa(N_CSA * FWD_IDX_SCORE)
-TIME_O = tg(L * FWD_O)
-TIME_MOE = tg(L * (FWD_SHARED + FWD_ROUTED))
-TIME_HCA = thca(N_HCA * FWD_HCA_CORE)
-TIME_CSA = tcsa(N_CSA * FWD_CSA_CORE)
+TIME_QUP = L * bound(gemm(T, Q_LORA, HEADS * HD), ETA_GEMM, gemm_bytes(T, Q_LORA, HEADS * HD), COMM_BWD_ATTN)
+TIME_IDX = N_CSA * (
+    bound(FWD_IDX_PROJ, ETA_GEMM, gemm_bytes(T, Q_LORA, IDX_H * IDX_D) + gemm_bytes(T, H, IDX_H) + 2 * gemm_bytes(T, H, 2 * IDX_D), COMM_BWD_ATTN)
+    + bound(FWD_IDX_SCORE, ETA_CSA, BYTES_IDX, COMM_BWD_ATTN)
+)
+TIME_O = L * bound(FWD_O, ETA_GEMM, gemm_bytes(T, HEADS * HD, O_LORA) + gemm_bytes(T, O_GROUPS * O_LORA, H), COMM_BWD_ATTN)
+TIME_MOE = L * bound(FWD_SHARED + FWD_ROUTED, ETA_GEMM, 3 * gemm_bytes(T, H, INTER) + 3 * gemm_bytes(RT, H, INTER) + RT * INTER * 3 * B, COMM_BWD_MOE)
+TIME_HCA = N_HCA * bound(FWD_HCA_CORE, ETA_HCA, BYTES_HCA_CORE, COMM_BWD_ATTN)
+TIME_CSA = N_CSA * bound(FWD_CSA_CORE, ETA_CSA, BYTES_CSA_CORE, COMM_BWD_ATTN)
 TIME_SEL = TIME_QUP + TIME_IDX + TIME_O
 TIME_FULL = FWD_TIME
 
@@ -313,7 +359,7 @@ def build():
         ["FSDP", "沿 DP=1024，跨超节点", "注意力和本卡 32 个专家都再切到 1024 个 DP 副本"],
         ["参数", f"全集群 {P_TOTAL/1e12:.2f} T；FSDP 前每卡 {P_LOCAL/1e9:.1f} B", f"分片后每卡 {P_LOCAL/DP/1e9:.3f} B"],
         ["训练状态", f"FP16 权重+梯度+动量约 {gb(STATE):.1f} GB", f"HBM 384 GB，留 24 GB 后激活额度 {gb(ROOM):.0f} GB"],
-        ["算力", "FP16 cube 3.6 PFLOPS，vector 180 TFLOPS", "GEMM 80%，CSA 54.91%，HCA 71.39%"],
+        ["算力", "FP16 cube 3.6 PFLOPS，HBM 38.4 TB/s", "操作时间取算力时间与访存时间的较大值"],
     ]
     table(s, 0.32, 0.70, 12.7, 4.70, rows, [1.6, 5.3, 5.8], 11)
     text(s, 0.38, 5.55, 12.55, 1.35,
@@ -378,7 +424,7 @@ def build():
     text(s, 0.38, 5.42, 12.55, 1.45,
          "题目没有给 H2D 峰值。上表是把搬运藏进热卡计算窗口所需的有效带宽。\n"
          f"路由输入是卸载主体。前向一层约 {FWD_TIME/L*1e3:.0f} ms，要在下一层算完前写入 {gb(RT_IN):.2f} GB，D2H 约 {D2H_LAYER/1e9:.0f} GB/s。反向一层窗口更长，H2D 约 {H2D_LAYER/1e9:.0f} GB/s。\n"
-         "HBM 访存 38.4 TB/s 是卡内带宽，不能代替 H2D。H2D 低于上表时，取回会露在反向临界路径上。",
+         f"HBM 访存 {HBM_BW/1e12:.1f} TB/s。计算与 D2D 或 H2D 并发时，计算可用带宽要扣除通信带宽：注意力窗口扣 FSDP {BW_OUT/1e9:.0f} GB/s 和 D2H，MoE 窗口扣节点内 {BW_IN/1e12:.1f} TB/s 和 D2H。H2D 低于上表时，取回会露在反向临界路径上。",
          12)
 
     s = prs.slides.add_slide(blank)
@@ -424,7 +470,8 @@ def build():
          f"前向热卡计算 {FWD_TIME:.2f} s，反向按 2 倍计 {BWD_TIME:.2f} s。模型 FLOPs 分子为 {MODEL/1e15:.1f} PFLOP。\n"
          f"不重计算 step {STEP0:.2f} s，MFU {MFU0*100:.1f}%，前提是卸载被掩盖。全层重计算 {STEP_FULL:.2f} s，MFU {MFU_FULL*100:.1f}%。选择性重计算 {STEP_SEL:.2f} s，MFU {MFU_SEL*100:.1f}%。\n"
          f"FSDP 每层要汇聚注意力 {gb(GATHER_ATTN):.2f} GB、本卡专家 {gb(GATHER_EXP):.2f} GB，合计 {gb(GATHER):.2f} GB，在 160 GB/s 上约 {GATHER/BW_OUT*1e3:.0f} ms。一层热卡计算约 {FWD_TIME/L*1e3:.0f} ms，预取下一层参数可以盖住。\n"
-         f"梯度 reduce-scatter 约 {gb(RS):.0f} GB、{RS/BW_OUT:.2f} s。反向有 {BWD_TIME:.1f} s，按层把梯度桶发出去可以重叠；若等反向结束再同步，这 {RS/BW_OUT:.2f} s 会露出来。规划 MFU 只把最后一层的同步尾部算作暴露。",
+         f"梯度 reduce-scatter 约 {gb(RS):.0f} GB、{RS/BW_OUT:.2f} s。反向有 {BWD_TIME:.1f} s，按层把梯度桶发出去可以重叠；若等反向结束再同步，这 {RS/BW_OUT:.2f} s 会露出来。规划 MFU 只把最后一层的同步尾部算作暴露。\n"
+         f"HBM 约束已计入：注意力窗口可用访存约 {avail_hbm(COMM_ATTN)/1e12:.2f} TB/s，MoE 窗口约 {avail_hbm(COMM_MOE)/1e12:.2f} TB/s。CSA、HCA、MoE 的访存时间仍小于算力时间，操作时间取较大值后仍由算力决定。",
          12)
 
     s = prs.slides.add_slide(blank)
@@ -439,6 +486,7 @@ def build():
         ["节点内带宽", "4 TB/s，效率 90%，争抢时均分", "本文 CP 与 EP 争抢时按各 1.8 TB/s"],
         ["节点间带宽", "200 GB/s，效率 80%，即 160 GB/s", "FSDP 汇聚和梯度同步都走这条"],
         ["算力效率", "GEMM 80%，CSA 54.91%，HCA 71.39%", "Indexer 打分和 CSA 核心注意力按 CSA 效率；HCA 核心注意力按 HCA 效率"],
+        ["HBM 带宽", "38.4 TB/s；并发时扣除 D2D/H2D 带宽", "注意力扣 FSDP 与卸载带宽，MoE 扣节点内带宽与卸载带宽"],
         ["H2D / DRAM", "题目未给峰值和容量", "只给出所需带宽和热卡卸载容量"],
         ["TP / PP", "未给，按 TP=1、PP=1", "加 PP 后常驻激活和卸载量下降"],
     ]

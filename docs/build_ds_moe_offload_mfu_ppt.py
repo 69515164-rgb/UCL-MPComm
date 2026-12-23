@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Huawei-style deck: activation offload, MFU, and FSDP for CP=4096 DP=256 EP=1024."""
+"""Huawei-style deck: activation offload, MFU, and FSDP for CP=4096 DP=256 EP=512."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ GOLD, GOLD_BG = "7A541C", "F8F1E4"
 BLUE_BG = "E8EEF5"
 
 S = 8 * 1024 * 1024
-CP, DP, EP = 4096, 256, 1024
+CP, DP, EP = 4096, 256, 512
 CARDS = CP * DP
 L, N_CSA, N_HCA = 61, 30, 31
 H, HEADS, HD = 12288, 192, 512
@@ -205,8 +205,16 @@ LAST_MOE = LAST["t_moe"]
 EARLY_ATTN_CSA = EARLY["t_csa"] + T_ELEM
 EARLY_ATTN_HCA = EARLY["t_hca"] + T_ELEM
 EARLY_MOE = EARLY["t_moe"]
-EXP_REP = 4
-EXP_AR_LAYER = 2 * (EXP_REP - 1) / EXP_REP * (EXP * 3 * H * INTER) * RS_BYTES / BW_OUT
+EXP_REP = CP // EP
+EXP_PER_SN = 1024 // EP
+EXP_GRAD = EXP * 3 * H * INTER * RS_BYTES
+if EXP_PER_SN == 1:
+    EXP_AR_LAYER = 2 * (EXP_REP - 1) / EXP_REP * EXP_GRAD / BW_OUT
+else:
+    EXP_AR_LAYER = (
+        2 * (EXP_PER_SN - 1) / EXP_PER_SN * EXP_GRAD / BW_IN
+        + 2 * (3 / 4) * EXP_GRAD / BW_OUT
+    )
 MOE_SYNC = RS_MOE / BW_OUT + EXP_AR_LAYER
 # Backward attention window must finish this layer's MoE sync and prefetch
 # the previous layer's MoE weights. HCA attention backward is the tight window.
@@ -295,6 +303,46 @@ def step_mfu(extra):
 STEP_ALL, MFU_ALL = step_mfu(0)
 STEP_SEL, MFU_SEL = step_mfu(TIME_SEL)
 STEP_FULL, MFU_FULL = step_mfu(TIME_FULL)
+
+BW_H2D = 200e9 * 0.80
+BW_D2D80 = 4e12 * 0.80
+PEAK_IDX = (T * vis_idx(CP - 1) * B) / (2 * LAST["t_csa"])
+PEAK_CSA_SCORE = (T * (TOPK_IDX + WIN) * HEADS * B) / (2 * LAST["t_csa"])
+MOE_MID_LAYER = RT * 2 * INTER * B + RT * INTER * B + RT * H * B + T * 2 * INTER * B + T * INTER * B
+PEAK_MOE_MID = MOE_MID_LAYER / (2 * LAST["t_moe"])
+TIME_H2D = T_HCA + T_MOE
+KEEP_H2D = TOTAL_ACT - ACT["HCA 分数"] - ACT["MoE 中间量"]
+
+
+def fsdp_exposed(bw_ag):
+    need = MOE_SYNC + AG_MOE / bw_ag
+    hca_ex = max(0.0, need - 2 * LAST_ATTN_HCA)
+    csa_ex = max(0.0, need - 2 * LAST_ATTN_CSA)
+    moe_need = max(RS_ATTN_CSA, RS_ATTN_HCA) / BW_OUT + max(AG_ATTN_CSA, AG_ATTN_HCA) / bw_ag
+    moe_ex = max(0.0, moe_need - 2 * LAST_MOE)
+    fwd_ex = (
+        N_CSA * max(0.0, AG_MOE / bw_ag - LAST_ATTN_CSA)
+        + N_HCA * max(0.0, AG_MOE / bw_ag - LAST_ATTN_HCA)
+        + L * max(0.0, max(AG_ATTN_CSA, AG_ATTN_HCA) / bw_ag - LAST_MOE)
+    )
+    start = AG_EMB / bw_ag + max(0.0, AG_ATTN_CSA / bw_ag - T_EMBED_FWD)
+    end = max(0.0, RS_ATTN_CSA / BW_OUT - T_EMBED_BWD) + RS_EMB / BW_OUT
+    return start + end + N_HCA * hca_ex + N_CSA * csa_ex + L * moe_ex + fwd_ex
+
+
+def mfu_with(exposed, extra):
+    step = FWD_TIME + BWD_TIME + exposed + extra
+    return step, MODEL / (PEAK * step)
+
+
+EXPOSED_PARAM = fsdp_exposed(BW_OUT)
+EXPOSED_BUS = fsdp_exposed(BW_D2D80)
+STEP_BASE, MFU_BASE = mfu_with(EXPOSED_PARAM, TIME_FULL)
+STEP_OPT1, MFU_OPT1 = mfu_with(EXPOSED_PARAM, TIME_H2D)
+STEP_OPT2, MFU_OPT2 = mfu_with(EXPOSED_PARAM, 0.0)
+STEP_OPT3, MFU_OPT3 = mfu_with(EXPOSED_BUS, 0.0)
+STEP_BUS_SEL, MFU_BUS_SEL = mfu_with(EXPOSED_BUS, TIME_SEL)
+STEP_BUS_FULL, MFU_BUS_FULL = mfu_with(EXPOSED_BUS, TIME_FULL)
 
 
 def rgb(value):
@@ -433,7 +481,7 @@ def build():
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
     blank = prs.slide_layouts[6]
-    foot = "8M   CP=4096  DP=256  EP=1024  FSDP   不均衡度0.3   口径见末页"
+    foot = "8M   CP=4096  DP=256  EP=512  FSDP   不均衡度0.3   口径见末页"
 
     s = prs.slides.add_slide(blank)
     chrome(s, 1, f"HBM 约束下 MFU 最优：全部保留，卸载 {gb(OFF_ALL):.0f} GB，MFU {MFU_ALL*100:.1f}%", foot)
@@ -480,13 +528,13 @@ def build():
          11)
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 3, "并行信息：CP=4096，DP=256，EP=1024，FSDP 沿 DP 切开", foot)
+    chrome(s, 3, "并行信息：CP=4096，DP=256，EP=512，FSDP 沿 DP 切开", foot)
     rows = [
         ["项目", "取值", "含义"],
         ["总卡数", "1,048,576 = 4096 × 256", "一个 DP 副本做一条 8M 序列的 CP"],
         ["CP", "4096", f"每卡 {T} token；因果可见范围随 CP rank 变化"],
         ["DP", "256", "FSDP 分片组；跨超节点"],
-        ["EP", "1024", f"每卡 {EXP} 个路由专家；一组正好 1 个超节点"],
+        ["EP", "512", f"每卡 {EXP} 个路由专家；一组 512 卡，半个超节点"],
         ["TP / PP", "1 / 1", "题目未给，按不切张量、不切流水"],
         ["FSDP", "开启，沿 DP=256", "切开参数、FP32 梯度和优化器状态；激活留在本卡"],
         ["microbatch", "每个 DP 副本 1 条 8M 序列", "每卡 2048 token"],
@@ -504,7 +552,7 @@ def build():
     rows = [
         ["项目", "取值", "本次有效值"],
         ["集群规模", "1,048,576 卡", "1024 个超节点"],
-        ["超节点", "1024 卡", "EP=1024 与超节点重合"],
+        ["超节点", "1024 卡", "EP=512，一个超节点内 2 个 EP 组"],
         ["FP16 cube", "3.6 PFLOPS", "MFU 分母用这个峰值"],
         ["vector", "180 TFLOPS", "RMSNorm、SwiGLU 等向量算子"],
         ["HBM 容量", "384 GB", f"分片训练状态 {gb(STATE):.2f} GB，预留 24 GB，激活额度 {gb(ROOM):.1f} GB"],
@@ -539,7 +587,7 @@ def build():
         (0.28, "残差相加"),
         (2.42, "RMSNorm"),
         (4.56, "路由\n每 token 选 74"),
-        (6.70, "Dispatch\nEP=1024"),
+        (6.70, "Dispatch\nEP=512"),
         (8.84, "共享专家 +\n路由专家 FFN"),
         (10.98, "Combine\n输出残差"),
     ]
@@ -645,13 +693,13 @@ def build():
     s = prs.slides.add_slide(blank)
     chrome(s, 9, "FSDP 分片：参数、FP32 梯度和优化器状态沿 DP=256 切开", foot)
     text(s, 0.32, 0.62, 12.7, 0.42,
-         "EP=1024 先把 4096 个路由专家放到每卡 4 个。FSDP 再沿 DP=256 切开本卡参数、梯度和优化器状态。同一 DP 副本里的 CP 卡保存同一份参数分片。激活按本卡 token 和专家负载存放。",
+         f"EP=512 先把 4096 个路由专家放到每卡 {EXP} 个。FSDP 再沿 DP=256 切开本卡参数、梯度和优化器状态。同一 DP 副本里的 CP 卡保存同一份参数分片。激活按本卡 token 和专家负载存放。",
          12)
     rows = [
         ["分片对象", "FSDP 前每卡", "DP=256 分片后", "常驻格式"],
         ["注意力、路由、共享专家", f"{P_DENSE/1e9 - P_EMBED/1e9:.2f} B", f"{(P_ATTN+P_ROUTER+P_SHARED)/DP/1e9:.3f} B", "FP16 参数分片"],
         ["嵌入和输出头", f"{P_EMBED/1e9:.2f} B", f"{P_EMBED/DP/1e9:.3f} B", "FP16 参数分片"],
-        ["本卡 4 个路由专家", f"{P_EXP/1e9:.2f} B", f"{P_EXP/DP/1e9:.3f} B", "FP16 参数分片"],
+        [f"本卡 {EXP} 个路由专家", f"{P_EXP/1e9:.2f} B", f"{P_EXP/DP/1e9:.3f} B", "FP16 参数分片"],
         ["参数合计", f"{P_LOCAL/1e9:.2f} B", f"{P_LOCAL/DP/1e9:.3f} B", f"训练状态 {gb(STATE):.2f} GB"],
         ["梯度分片", "反向得到完整梯度", f"{P_LOCAL/DP/1e9:.3f} B", "FP32，4 字节"],
         ["优化器", "主权重、动量、方差", "各留 1/256", "FP32，合计 12 字节"],
@@ -679,7 +727,7 @@ def build():
     s = prs.slides.add_slide(blank)
     chrome(s, 10, "FSDP 时序：attention 与 MoE 分开汇聚，按各自计算窗口判断掩盖", foot)
     text(s, 0.32, 0.58, 12.7, 0.40,
-         "每层前向、反向各做两次 FP16 AllGather。attention 汇聚与上一层 MoE 重叠，MoE 汇聚与本层 attention 重叠。节点间链路按 160 GB/s 串行。MoE 汇聚含路由、共享专家和本卡 4 个专家。",
+         f"每层前向、反向各做两次 FP16 AllGather。attention 汇聚与上一层 MoE 重叠，MoE 汇聚与本层 attention 重叠。节点间链路按 160 GB/s 串行。MoE 汇聚含路由、共享专家和本卡 {EXP} 个专家。",
          12)
     text(s, 0.28, 1.02, 2.15, 0.22, "末段卡前向 HCA", 11, True, NAVY)
     rect(s, 2.50, 1.02, 3.15, 0.24, TEAL)
@@ -712,8 +760,8 @@ def build():
     ]
     table(s, 0.22, 2.24, 12.88, 2.55, rows, [2.35, 3.55, 4.55, 2.43], 10)
     text(s, 0.28, 4.90, 12.75, 1.95,
-         f"MoE 反向同步 = FP32 ReduceScatter {RS_MOE/BW_OUT*1e3:.1f} ms + 4 个超节点专家归约 {EXP_AR_LAYER*1e3:.1f} ms = {MOE_SYNC*1e3:.1f} ms，再加上一层 MoE 预取 {AG_MOE/BW_OUT*1e3:.1f} ms，合计 {HCA_BWD_NEED*1e3:.1f} ms。"
-         f"末段卡 HCA attention 反向只有 {2*LAST_ATTN_HCA*1e3:.1f} ms，31 层共露出 {EXPOSE_HCA*1e3:.1f} ms。CSA attention 反向 {2*LAST_ATTN_CSA*1e3:.1f} ms，可以盖住。\n"
+         f"MoE 反向同步 = FP32 ReduceScatter {RS_MOE/BW_OUT*1e3:.1f} ms + {EXP_REP} 张持有卡专家归约 {EXP_AR_LAYER*1e3:.1f} ms = {MOE_SYNC*1e3:.1f} ms，再加上一层 MoE 预取 {AG_MOE/BW_OUT*1e3:.1f} ms，合计 {HCA_BWD_NEED*1e3:.1f} ms。"
+         f"末段卡 HCA attention 反向 {2*LAST_ATTN_HCA*1e3:.1f} ms，31 层共露出 {EXPOSE_HCA*1e3:.1f} ms。CSA attention 反向 {2*LAST_ATTN_CSA*1e3:.1f} ms，30 层共露出 {EXPOSE_CSA*1e3:.1f} ms。\n"
          f"步首露出 {EXPOSE_START*1e3:.1f} ms：嵌入汇聚 {AG_EMB/BW_OUT*1e3:.1f} ms，加上第 1 层 attention 汇聚里嵌入前向盖不住的部分。步尾露出 {EXPOSE_END*1e3:.1f} ms：第 1 层 attention 的 FP32 同步和嵌入同步。按第 1 层为 CSA 计算。\n"
          f"集群一步露出的 FSDP 通信合计 {EXPOSED*1e3:.1f} ms。反向开始前保留末层 attention、末层 MoE 和输出头的完整 FP16 权重，约 {gb(GATHER+AG_EMB):.2f} GB，放在 24 GB 预留里。优化器时间本次未计入。\n"
          f"前端卡 CSA attention 前向 {EARLY_ATTN_CSA*1e3:.1f} ms，盖不住 MoE 汇聚 {AG_MOE/BW_OUT*1e3:.1f} ms；其 MoE 前向 {EARLY_MOE*1e3:.1f} ms，可以盖住下一层 attention 汇聚。前端卡跨超节点 CP 压缩 KV 汇集约 {CP_BYTES/BW_OUT*1e3:.1f} ms，CSA 前向只有 {EARLY['t_csa']*1e3:.1f} ms，仍然露在该卡上。",
@@ -738,7 +786,7 @@ def build():
     ]
     table(s, 0.22, 0.68, 12.9, 5.15, rows, [2.2, 5.5, 5.2], 11)
     text(s, 0.38, 6.00, 12.55, 0.85,
-         "本材料按 CP=4096、DP=256、EP=1024、FSDP、8M 序列计算。模型、并行和集群字段见第 2 至第 4 页。",
+         "本材料按 CP=4096、DP=256、EP=512、FSDP、8M 序列计算。模型、并行和集群字段见第 2 至第 4 页。后面三页给出 H2D 受限、参数预取平面和优化叠加。",
          12)
 
     s = prs.slides.add_slide(blank)
@@ -779,6 +827,83 @@ def build():
     text(s, 0.38, 5.70, 12.55, 1.15,
          f"一步时间按全保留、不重计算统计：前向 {FWD_TIME/STEP_ALL*100:.1f}%，反向 {BWD_TIME/STEP_ALL*100:.1f}%，露出的 FSDP 通信 {EXPOSED/STEP_ALL*100:.1f}%。\n"
          f"HBM 激活额度 {gb(ROOM):.1f} GB 中，{gb(RELOAD_BUF):.1f} GB 留给 H2D 双缓冲，驻留激活上限 {gb(RESIDENT):.1f} GB。留在卡上的路由专家输入约 {gb(hbm_route):.1f} GB，压缩 KV 与 Indexer key 留在 HBM。",
+         12)
+
+    s = prs.slides.add_slide(blank)
+    chrome(s, 13, "H2D 按 200 GB/s、效率 80%：选择性重计算的 MFU 摸高", foot)
+    text(s, 0.32, 0.62, 12.7, 0.46,
+         f"H2D 有效带宽 = 200 × 80% = {BW_H2D/1e9:.0f} GB/s。取回峰值高于这条带宽的激活改为重计算，其余保留。FSDP 参数预取仍走参数面 160 GB/s。",
+         12)
+    rows = [
+        ["激活", "取回峰值", "相对 160 GB/s", "本页处理"],
+        ["HCA 分数", f"{PEAK_HCA/1e9:.0f} GB/s", "高于上限", "重计算"],
+        ["MoE 中间量", f"{PEAK_MOE_MID/1e9:.0f} GB/s", "高于上限", "重计算"],
+        ["Indexer 分数", f"{PEAK_IDX/1e9:.0f} GB/s", "低于上限", "保留并卸载"],
+        ["路由专家输入", f"{PEAK_ROUTE/1e9:.0f} GB/s", "低于上限", "保留并卸载"],
+        ["CSA 分数、投影、压缩 KV", "均低于 160 GB/s", "低于上限", "保留"],
+    ]
+    table(s, 0.28, 1.16, 12.75, 2.45, rows, [3.3, 2.5, 3.2, 3.75], 11)
+    rows = [
+        ["项目", "全部重计算", "H2D 160 GB/s 选择性重计算", "H2D 足够时全保留"],
+        ["重计算内容", "除残差外全部重算", "HCA 分数、MoE 中间量", "无"],
+        ["重计算时间", f"{TIME_FULL:.2f} s", f"{TIME_H2D:.2f} s", "0"],
+        ["一步时间", f"{STEP_BASE:.2f} s", f"{STEP_OPT1:.2f} s", f"{STEP_OPT2:.2f} s"],
+        ["规划 MFU", f"{MFU_BASE*100:.1f}%", f"{MFU_OPT1*100:.1f}%", f"{MFU_OPT2*100:.1f}%"],
+        ["相对全部重计算", "基线", f"+{(MFU_OPT1-MFU_BASE)*100:.1f} 个百分点", f"+{(MFU_OPT2-MFU_BASE)*100:.1f} 个百分点"],
+    ]
+    table(s, 0.28, 3.76, 12.75, 2.15, rows, [2.4, 3.2, 4.15, 3.0], 11)
+    text(s, 0.32, 6.05, 12.7, 0.85,
+         f"选择性重计算时间 = HCA 分数重算 {T_HCA:.2f} s + MoE 中间量重算 {T_MOE:.2f} s = {TIME_H2D:.2f} s。"
+         f"保留激活 {gb(KEEP_H2D):.0f} GB，HBM 放不下的部分卸载到外部存储。\n"
+         f"在 160 GB/s 限制下，选择性重计算把 MFU 从全部重计算的 {MFU_BASE*100:.1f}% 提到 {MFU_OPT1*100:.1f}%。"
+         f"若 H2D 能到 D2D，全保留可到 {MFU_OPT2*100:.1f}%，但那一档要求峰值 {PEAK_HCA/1e9:.0f} GB/s。",
+         12)
+
+    s = prs.slides.add_slide(blank)
+    chrome(s, 14, "FSDP 参数预取：参数面 160 GB/s 与总线平面 3200 GB/s", foot)
+    text(s, 0.32, 0.62, 12.7, 0.50,
+         "参数面按节点间 200 GB/s、效率 80%，有效 160 GB/s。总线平面按节点内 D2D 4 TB/s、效率 80%，有效 3200 GB/s。梯度 ReduceScatter 和专家归约仍走参数面。这里只改前向、反向的参数预取带宽。",
+         12)
+    rows = [
+        ["项目", "参数面预取", "总线平面预取"],
+        ["有效带宽", "160 GB/s", "3200 GB/s"],
+        ["MoE 参数汇聚", f"{gb(AG_MOE):.2f} GB，{AG_MOE/BW_OUT*1e3:.1f} ms", f"{gb(AG_MOE):.2f} GB，{AG_MOE/BW_D2D80*1e3:.2f} ms"],
+        ["CSA attention 汇聚", f"{gb(AG_ATTN_CSA):.2f} GB，{AG_ATTN_CSA/BW_OUT*1e3:.1f} ms", f"{gb(AG_ATTN_CSA):.2f} GB，{AG_ATTN_CSA/BW_D2D80*1e3:.2f} ms"],
+        ["末段卡前向", "MoE 汇聚可被 HCA attention 盖住", "汇聚不到 1 ms，前向可盖住"],
+        ["反向 attention 窗口", "CSA、HCA 都盖不住 MoE 同步加预取", "预取缩短，同步时间仍在"],
+        ["一步露出的 FSDP 通信", f"{EXPOSED_PARAM*1e3:.0f} ms", f"{EXPOSED_BUS*1e3:.0f} ms"],
+        ["全保留不重算 MFU", f"{MFU_OPT2*100:.1f}%", f"{MFU_OPT3*100:.1f}%"],
+        ["全部重计算 MFU", f"{MFU_BASE*100:.1f}%", f"{MFU_BUS_FULL*100:.1f}%"],
+    ]
+    table(s, 0.28, 1.22, 12.75, 4.15, rows, [3.3, 4.7, 4.75], 11)
+    text(s, 0.32, 5.55, 12.7, 1.30,
+         f"总线平面把 MoE 预取从 {AG_MOE/BW_OUT*1e3:.1f} ms 降到 {AG_MOE/BW_D2D80*1e3:.2f} ms。反向窗口的主要时间仍是 MoE 梯度同步 {MOE_SYNC*1e3:.1f} ms。\n"
+         f"全保留不重算时，参数预取改走总线平面，MFU 从 {MFU_OPT2*100:.1f}% 提到 {MFU_OPT3*100:.1f}%，增加 {(MFU_OPT3-MFU_OPT2)*100:.1f} 个百分点。\n"
+         "前向在两种平面上都能盖住。总线平面减少的是反向窗口里的预取时间，梯度同步仍按参数面计算。",
+         12)
+
+    s = prs.slides.add_slide(blank)
+    chrome(s, 15, "优化叠加：从全部重计算到激活卸载和参数预取", foot)
+    rows = [
+        ["阶段", "做法", "重计算", "激活加载", "参数预取", "一步时间", "MFU"],
+        ["基线", "全部重计算", f"{TIME_FULL:.2f} s", "不取回", "参数面 160 GB/s", f"{STEP_BASE:.2f} s", f"{MFU_BASE*100:.1f}%"],
+        ["优化 1", "H2D 选择性重计算", f"{TIME_H2D:.2f} s", "200 GB/s × 80%", "参数面 160 GB/s", f"{STEP_OPT1:.2f} s", f"{MFU_OPT1*100:.1f}%"],
+        ["优化 2", "在网 cache + L1.5 卸载激活", "0", "D2D × 80%", "参数面 160 GB/s", f"{STEP_OPT2:.2f} s", f"{MFU_OPT2*100:.1f}%"],
+        ["优化 3", "再卸载 FSDP 参数", "0", "D2D × 80%", "D2D × 80%", f"{STEP_OPT3:.2f} s", f"{MFU_OPT3*100:.1f}%"],
+    ]
+    table(s, 0.18, 0.70, 12.95, 2.35, rows, [1.3, 3.3, 1.5, 2.0, 2.15, 1.4, 1.3], 10)
+    rows = [
+        ["叠加", "相对上一阶段", "MFU 变化", "这一档拿到的收益"],
+        ["基线", "全部重计算，预取走参数面", f"{MFU_BASE*100:.1f}%", "重计算时间进入一步"],
+        ["优化 1", "只重算峰值超过 160 GB/s 的激活", f"+{(MFU_OPT1-MFU_BASE)*100:.1f} 个百分点", "保留低峰值激活，少做一部分重计算"],
+        ["优化 2", "激活改走在网 cache 和 L1.5，按 D2D 取回", f"+{(MFU_OPT2-MFU_OPT1)*100:.1f} 个百分点", "HCA 分数和 MoE 中间量不再重算"],
+        ["优化 3", "FSDP 参数也走在网 cache 和 L1.5", f"+{(MFU_OPT3-MFU_OPT2)*100:.1f} 个百分点", "参数预取从参数面改到总线平面"],
+    ]
+    table(s, 0.18, 3.22, 12.95, 2.15, rows, [1.5, 4.5, 2.3, 4.65], 10)
+    text(s, 0.32, 5.55, 12.7, 1.30,
+         f"四档都按 EP=512、末段热卡、有用 FLOPs {MODEL/1e15:.2f} PFLOP 计算。D2D 有效带宽 = 4 TB/s × 80% = {BW_D2D80/1e9:.0f} GB/s。\n"
+         f"从基线 {MFU_BASE*100:.1f}% 叠加到优化 3，MFU 到 {MFU_OPT3*100:.1f}%，共增加 {(MFU_OPT3-MFU_BASE)*100:.1f} 个百分点。\n"
+         "优化 2 消除重计算后，剩下的缺口主要是末段卡计算时间，以及参数面梯度同步盖不住的反向窗口。优化 3 只缩短参数预取，梯度同步仍走参数面。",
          12)
 
     prs.save(OUT)

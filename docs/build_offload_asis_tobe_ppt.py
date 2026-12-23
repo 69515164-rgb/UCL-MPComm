@@ -211,55 +211,74 @@ def draw_npu(slide, x, y, caption="NPU\nHBM"):
     return box(slide, x, y, 0.92, 0.58, caption, TEAL_BG, TEAL, 10)
 
 
+def gantt(slide, x, y, name, bars, track=10.55):
+    text(slide, x, y, 1.20, 0.24, name, 11, True, NAVY, anchor=MSO_ANCHOR.MIDDLE)
+    rect(slide, x + 1.24, y, track, 0.24, SOFT)
+    for offset, width, fill, caption in bars:
+        bar = rrect(slide, x + 1.24 + offset, y, width, 0.24, fill, fill)
+        label(bar, caption, 9, True, WHITE)
+
+
 def slide_activation(prs):
     s = prs.slides.add_slide(prs.slide_layouts[6])
     chrome(
         s, 1,
-        "激活卸载：在网 CACHE 用 ",
-        "3200 GB/s 换掉重计算",
-        "在网 CACHE 价值    ·    激活以存代算    ·    EP=512    ·    可编辑",
+        "激活卸载：全部重计算，换成 ",
+        "在网 CACHE 以存代算",
+        "在网 CACHE 价值    ·    激活以存代算    ·    基线为全部重计算    ·    可编辑",
     )
-    section(s, 0.38, 0.74, 6.0, "AS IS    主机 H2D，反向窗口盖不住")
-    section(s, 6.90, 0.74, 6.0, "TO BE    L1.5 → Scale-up CACHE → HBM")
 
-    # AS IS network
-    rect(s, 0.38, 1.10, 6.20, 3.18, PANEL)
-    box(s, 0.70, 1.20, 3.20, 0.40, "Scale-out 交换机    不参与取回", SOFT, MUTED, 10, True, MUTED)
-    supernode_frame(s, 0.54, 1.70, 3.55, 2.40, "超节点    Scale-up 4 TB/s")
-    box(s, 0.74, 2.00, 3.16, 0.52, "Scale-up 交换机    无在网 CACHE", SOFT, MUTED, 11, True, MUTED)
-    vline(s, 1.50, 2.52, 0.22, MUTED)
-    vline(s, 2.80, 2.52, 0.22, MUTED)
-    draw_npu(s, 1.04, 2.76)
-    draw_npu(s, 2.34, 2.76)
-    box(s, 4.28, 1.78, 2.08, 0.62, "主机 DRAM", GOLD_BG, GOLD, 12)
-    hline(s, 3.26, 3.00, 1.02, GOLD)
-    arrow_left(s, 3.26, 2.94, GOLD)
-    text(s, 4.22, 2.52, 2.20, 0.40, "H2D 取回\n160 GB/s", 11, True, GOLD, PP_ALIGN.CENTER)
-    box(s, 4.28, 3.28, 2.08, 0.70, "重计算\nHCA 分数 / MoE 中间量", RED_BG, RED, 11)
+    # AS IS: full recompute, forward then backward.
+    section(s, 0.38, 0.72, 12.4, "AS IS    全部重计算")
+    rect(s, 0.38, 1.04, 12.55, 1.42, PANEL)
+    gantt(s, 0.52, 1.16, "前向", [(0.00, 2.64, TEAL, "前向计算  3.15 s")])
+    gantt(s, 0.52, 1.48, "反向", [
+        (2.72, 2.64, RED, "重计算  3.15 s"),
+        (5.44, 5.05, TEAL, "反向计算  6.31 s"),
+    ])
+    text(
+        s, 0.52, 1.82, 12.20, 0.50,
+        "前向算完即丢弃激活，只留残差。反向按层先重算前向，再求梯度。重计算与前向同量，一步多出 3.15 s。基线 MFU 27.6%。",
+        12, False, INK,
+    )
 
-    # TO BE network
-    rect(s, 6.90, 1.10, 6.05, 3.18, PANEL)
-    box(s, 8.40, 1.20, 3.00, 0.40, "Scale-out 交换机    本路径不经过", SOFT, MUTED, 10, True, MUTED)
-    supernode_frame(s, 7.06, 1.70, 5.72, 2.40, "超节点    Scale-up 交换机带在网 CACHE")
-    box(s, 7.24, 2.10, 1.55, 0.70, "L1.5\nDDR 池", GOLD_BG, GOLD, 11)
-    arrow_right(s, 8.86, 2.36, TEAL)
-    box(s, 9.14, 2.04, 1.78, 0.82, "Scale-up\n在网 CACHE", BLUE_BG, NAVY, 11)
-    arrow_right(s, 11.00, 2.36, TEAL)
-    box(s, 11.28, 2.10, 1.28, 0.70, "NPU 卡\nHBM", TEAL_BG, TEAL, 11)
-    text(s, 7.24, 3.00, 5.30, 0.42, "冷激活留在 L1.5，热窗口经 CACHE 进入 HBM。取回 3200 GB/s。", 11, False, INK)
-    text(s, 7.24, 3.42, 5.30, 0.42, "HCA 分数峰值 1186 GB/s，低于 3200 GB/s。", 11, True, TEAL)
+    # TO BE: keep activations, reload inside the backward window.
+    section(s, 0.38, 2.56, 12.4, "TO BE    前向卸载，反向取回，不再重计算")
+    rect(s, 0.38, 2.88, 12.55, 1.58, PANEL)
+    gantt(s, 0.52, 3.00, "前向", [(0.00, 2.64, TEAL, "前向计算  3.15 s")])
+    gantt(s, 0.52, 3.30, "卸载", [(1.20, 1.44, GOLD, "写入 L1.5")])
+    gantt(s, 0.52, 3.60, "取回", [(2.72, 1.55, TEAL, "CACHE 取回")])
+    gantt(s, 0.52, 3.90, "反向", [(2.72, 5.05, TEAL, "反向计算  6.31 s")])
+    text(
+        s, 0.52, 4.20, 12.20, 0.20,
+        "卸载与后续前向重叠，取回与上一层反向重叠。反向只做求导，不再重计算。",
+        12, False, INK,
+    )
 
-    # Timing
-    section(s, 0.38, 4.40, 6.0, "时序    取回超出反向窗口")
-    section(s, 6.90, 4.40, 6.0, "时序    取回落在反向窗口内")
-    timing_row(s, 0.38, 4.76, "反向计算", 3.10, TEAL, "HCA 反向窗口")
-    timing_row(s, 0.38, 5.06, "H2D 取回", 4.55, GOLD, "160 GB/s，超出窗口")
-    text(s, 0.38, 5.38, 6.10, 0.42, "峰值需求 1186 GB/s、226 GB/s，160 GB/s 盖不住。", 12, False, INK)
-    timing_row(s, 6.90, 4.76, "反向计算", 3.10, TEAL, "同一反向窗口")
-    timing_row(s, 6.90, 5.06, "CACHE 取回", 2.05, TEAL, "落在窗口内")
-    text(s, 6.90, 5.38, 6.00, 0.42, "激活保留，HCA 分数和 MoE 中间量不再重计算。", 12, False, INK)
+    # Movement under the TO BE timing: forward offload and backward reload.
+    section(s, 0.38, 4.56, 7.4, "搬移    前向卸载，反向取回")
+    rect(s, 0.38, 4.88, 8.05, 1.44, PANEL)
+    text(s, 0.52, 4.96, 1.30, 0.28, "前向卸载", 11, True, GOLD, anchor=MSO_ANCHOR.MIDDLE)
+    box(s, 1.85, 4.94, 1.55, 0.50, "NPU 卡\nHBM", TEAL_BG, TEAL, 10)
+    arrow_right(s, 3.48, 5.10, GOLD)
+    box(s, 3.78, 4.94, 1.85, 0.50, "Scale-up\n在网 CACHE", BLUE_BG, NAVY, 10)
+    arrow_right(s, 5.71, 5.10, GOLD)
+    box(s, 6.01, 4.94, 1.55, 0.50, "L1.5\nDDR 池", GOLD_BG, GOLD, 10)
+    text(s, 0.52, 5.54, 1.30, 0.28, "反向取回", 11, True, TEAL, anchor=MSO_ANCHOR.MIDDLE)
+    box(s, 1.85, 5.52, 1.55, 0.50, "L1.5\nDDR 池", GOLD_BG, GOLD, 10)
+    arrow_right(s, 3.48, 5.68, TEAL)
+    box(s, 3.78, 5.52, 1.85, 0.50, "Scale-up\n在网 CACHE", BLUE_BG, NAVY, 10)
+    arrow_right(s, 5.71, 5.68, TEAL)
+    box(s, 6.01, 5.52, 1.55, 0.50, "NPU 卡\nHBM", TEAL_BG, TEAL, 10)
 
-    judge(s, "在网 CACHE 的价值：以存代算。激活从 L1.5 经 Scale-up CACHE 回到 HBM，MFU 从 29.8% 提到 34.6%。")
+    rect(s, 8.58, 4.88, 4.35, 1.44, PANEL)
+    text(s, 8.74, 4.96, 4.05, 1.28,
+         "Scale-up 交换机上的在网 CACHE 提供 3200 GB/s。\n"
+         "HCA 分数峰值 1186 GB/s，取回落在反向窗口内。\n"
+         "HBM 只保留当前窗口和取回缓冲，冷激活留在 L1.5。",
+         12, False, INK)
+
+    judge(s, "在网 CACHE 的价值：以存代算。基线全部重计算 MFU 27.6%，激活经 CACHE 取回后提到 34.6%。")
 
 
 def slide_parameter(prs):

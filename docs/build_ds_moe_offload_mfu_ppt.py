@@ -560,11 +560,11 @@ def build():
         rows.append([name, f"{gb(size):.1f} GB", place, peak, "是"])
     table(s, 0.22, 0.66, 12.9, 4.35, rows, [3.3, 1.8, 3.3, 2.3, 2.2], 10)
     text(s, 0.38, 5.12, 12.55, 1.75,
-         f"HBM 384 GB = 训练状态 {gb(STATE):.2f} + 预留工作区 24 + 激活额度 {gb(ROOM):.1f} GB。H2D 取回要先落入 HBM，激活额度不能全部给驻留激活。\n"
-         f"取回缓冲按双缓冲计：当前层消费一份，同时预取下一层。末段卡单层 HCA 分数 {gb(HCA_SCORE_LAYER):.2f} GB，双缓冲 {gb(RELOAD_BUF):.1f} GB。24 GB 预留接不住这一层。\n"
-         f"驻留上限 = {gb(ROOM):.1f} − {gb(RELOAD_BUF):.1f} = {gb(RESIDENT):.1f} GB。卸载 = {gb(TOTAL_ACT):.1f} − {gb(RESIDENT):.1f} = {gb(OFF_ALL):.1f} GB。\n"
-         f"驻留区保留残差、压缩 KV、Indexer key、注意力输出，以及部分路由专家输入。峰值 H2D {PEAK_HCA/1e9:.0f} GB/s，平均 {AVG_ALL/1e9:.0f} GB/s，MFU {MFU_ALL*100:.1f}%。",
-         11)
+         f"本层缓冲 = T × 可见 key × 头数 × 2 字节 = {T} × {vis_hca(CP-1):.0f} × {HEADS} × 2 = {gb(HCA_SCORE_LAYER):.2f} GB\n"
+         f"双缓冲 = 2 × 本层缓冲 = 2 × {gb(HCA_SCORE_LAYER):.2f} = {gb(RELOAD_BUF):.2f} GB\n"
+         f"驻留上限 = 激活额度 − 双缓冲 = {gb(ROOM):.1f} − {gb(RELOAD_BUF):.2f} = {gb(RESIDENT):.1f} GB\n"
+         f"卸载 = 全保留激活 − 驻留上限 = {gb(TOTAL_ACT):.1f} − {gb(RESIDENT):.1f} = {gb(OFF_ALL):.1f} GB",
+         12)
 
     s = prs.slides.add_slide(blank)
     chrome(s, 8, "三种策略的空间、H2D 和 MFU", foot)

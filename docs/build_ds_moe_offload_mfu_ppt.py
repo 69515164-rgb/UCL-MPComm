@@ -214,7 +214,11 @@ ACT = {
     "HCA 分数": N_HCA * T * vis_hca(CP - 1) * HEADS * B,
 }
 TOTAL_ACT = sum(ACT.values())
-OFF_ALL = TOTAL_ACT - ROOM
+HCA_SCORE_LAYER = T * vis_hca(CP - 1) * HEADS * B
+RELOAD_BUFS = 2
+RELOAD_BUF = RELOAD_BUFS * HCA_SCORE_LAYER
+RESIDENT = ROOM - RELOAD_BUF
+OFF_ALL = TOTAL_ACT - RESIDENT
 KEEP_SEL = (
     ACT["mHC 残差"] + ACT["Q latent"] + ACT["注意力输出"] + ACT["CSA 压缩 KV"]
     + ACT["Indexer key"] + ACT["HCA 压缩 KV"] + ACT["路由专家输入"] + ACT["共享专家输入"]
@@ -379,7 +383,7 @@ def build():
     s = prs.slides.add_slide(blank)
     chrome(s, 1, f"HBM 约束下 MFU 最优：全部保留，卸载 {gb(OFF_ALL):.0f} GB，MFU {MFU_ALL*100:.1f}%", foot)
     card(s, 0.38, 0.72, 4.05, 1.55, "HBM",
-         f"384 GB 中激活额度 {gb(ROOM):.1f} GB。\n全保留激活 {gb(TOTAL_ACT):.0f} GB。\n单卡卸载 {gb(OFF_ALL):.0f} GB。")
+         f"激活额度 {gb(ROOM):.1f} GB。\n取回双缓冲 {gb(RELOAD_BUF):.1f} GB。\n驻留上限 {gb(RESIDENT):.1f} GB。\n单卡卸载 {gb(OFF_ALL):.0f} GB。")
     card(s, 4.58, 0.72, 4.15, 1.55, "H2D",
          f"峰值 {PEAK_HCA/1e9:.0f} GB/s。\n整段平均 {AVG_ALL/1e9:.0f} GB/s。\n峰值来自末段卡 HCA 分数。\n低于节点内 D2D 3600 GB/s。",
          GOLD_BG, GOLD)
@@ -393,7 +397,7 @@ def build():
     ]
     table(s, 0.38, 2.48, 12.55, 1.85, rows, [2.3, 1.8, 1.8, 2.0, 2.0, 2.65], 11)
     text(s, 0.38, 4.55, 12.55, 2.25,
-         "卸载原则：前向把反向还要用、且当前不必留在 HBM 的激活写入 DRAM；反向在消费前经 H2D 取回。HBM 只保留额度内的激活。\n"
+         "卸载原则：前向把激活写入 DRAM；反向 H2D 取回时，数据要先落入 HBM。激活额度里要留出取回缓冲，驻留激活不能占满。\n"
          "MFU 摸高时，凡是取回峰值不超过节点内 D2D 3600 GB/s 的激活都保留。本配置最高峰值是末段卡 HCA 分数 1186 GB/s，因此不重算。\n"
          f"MFU = 有用模型 FLOPs /（3.6 PFLOPS × 末段热卡一步时间）。有用 FLOPs 按各 CP 卡因果平均、专家均衡计算，为 {MODEL/1e15:.2f} PFLOP。\n"
          "全保留一步更短，所以 MFU 高于选择性重计算和全层重计算。选择性重计算仍重算 Indexer、HCA 分数和 MoE 中间量。",
@@ -536,12 +540,12 @@ def build():
          12)
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 7, "HBM 约束下的卸载清单：单卡保留 2954 GB，卸载 2597 GB", foot)
+    chrome(s, 7, f"HBM 约束下的卸载清单：驻留 {gb(RESIDENT):.0f} GB，卸载 {gb(OFF_ALL):.0f} GB", foot)
     rows = [["激活", "单卡 61 层", "放置", "取回峰值 H2D", "不重算"]]
     placement = [
         ("HCA 分数", ACT["HCA 分数"], "DRAM", f"{PEAK_HCA/1e9:.0f} GB/s"),
         ("MoE 中间量", ACT["MoE 中间量"], "DRAM", "224 GB/s"),
-        ("路由专家输入", ACT["路由专家输入"], "HBM 234 GB，DRAM 61 GB", "109 GB/s"),
+        ("路由专家输入", ACT["路由专家输入"], f"HBM {gb(RESIDENT - (ACT['mHC 残差'] + ACT['CSA 压缩 KV'] + ACT['Indexer key'] + ACT['HCA 压缩 KV'] + ACT['注意力输出'] + ACT['Q latent'] + ACT['共享专家输入'])):.0f} GB，其余 DRAM", "109 GB/s"),
         ("Indexer 分数", ACT["Indexer 分数"], "DRAM", "115 GB/s"),
         ("CSA 压缩 KV", ACT["CSA 压缩 KV"], "HBM", "0，不卸载"),
         ("Indexer key", ACT["Indexer key"], "HBM", "0，不卸载"),
@@ -556,10 +560,10 @@ def build():
         rows.append([name, f"{gb(size):.1f} GB", place, peak, "是"])
     table(s, 0.22, 0.66, 12.9, 4.35, rows, [3.3, 1.8, 3.3, 2.3, 2.2], 10)
     text(s, 0.38, 5.12, 12.55, 1.75,
-         f"预留激活空间对账：HBM 384 GB = 训练状态 {gb(STATE):.2f} GB + 预留工作区 24 GB + 激活额度 {gb(ROOM):.1f} GB。\n"
-         f"全保留激活 {gb(TOTAL_ACT):.1f} GB。其中 {gb(ROOM):.1f} GB 留在激活额度内，超出部分进入 DRAM：{gb(TOTAL_ACT):.1f} − {gb(ROOM):.1f} = {gb(OFF_ALL):.1f} GB。\n"
-         f"激活额度内放置：残差 {gb(ACT['mHC 残差']):.1f}、CSA 压缩 KV {gb(ACT['CSA 压缩 KV']):.1f}、Indexer key {gb(ACT['Indexer key']):.1f}、注意力输出 {gb(ACT['注意力输出']):.1f}、路由专家输入 234.3 GB，其余小张量补齐。\n"
-         f"因此第 7 页的卸载总量能对上预留空间。峰值 H2D {PEAK_HCA/1e9:.0f} GB/s，平均 {AVG_ALL/1e9:.0f} GB/s，MFU {MFU_ALL*100:.1f}%。",
+         f"HBM 384 GB = 训练状态 {gb(STATE):.2f} + 预留工作区 24 + 激活额度 {gb(ROOM):.1f} GB。H2D 取回要先落入 HBM，激活额度不能全部给驻留激活。\n"
+         f"取回缓冲按双缓冲计：当前层消费一份，同时预取下一层。末段卡单层 HCA 分数 {gb(HCA_SCORE_LAYER):.2f} GB，双缓冲 {gb(RELOAD_BUF):.1f} GB。24 GB 预留接不住这一层。\n"
+         f"驻留上限 = {gb(ROOM):.1f} − {gb(RELOAD_BUF):.1f} = {gb(RESIDENT):.1f} GB。卸载 = {gb(TOTAL_ACT):.1f} − {gb(RESIDENT):.1f} = {gb(OFF_ALL):.1f} GB。\n"
+         f"驻留区保留残差、压缩 KV、Indexer key、注意力输出，以及部分路由专家输入。峰值 H2D {PEAK_HCA/1e9:.0f} GB/s，平均 {AVG_ALL/1e9:.0f} GB/s，MFU {MFU_ALL*100:.1f}%。",
          11)
 
     s = prs.slides.add_slide(blank)
@@ -568,7 +572,8 @@ def build():
         ["项目", "全保留不重算", "选择性重计算", "全层重计算"],
         ["重算内容", "无", "分数、投影、MoE 中间量", "除残差外全部重算"],
         ["单卡激活", f"{gb(TOTAL_ACT):.0f} GB", f"{gb(KEEP_SEL):.0f} GB", "约 12 GB"],
-        ["HBM 激活额度", f"{gb(ROOM):.1f} GB", f"{gb(ROOM):.1f} GB", f"{gb(ROOM):.1f} GB"],
+        ["HBM 驻留上限", f"{gb(RESIDENT):.1f} GB", f"{gb(ROOM):.1f} GB", f"{gb(ROOM):.1f} GB"],
+        ["H2D 取回缓冲", f"{gb(RELOAD_BUF):.1f} GB 双缓冲", "4.8 GB，24 GB 预留可覆盖", "0"],
         ["单卡卸载", f"{gb(OFF_ALL):.0f} GB", f"{gb(OFF_SEL):.0f} GB", "0"],
         ["峰值 H2D", f"{PEAK_HCA/1e9:.0f} GB/s", f"{PEAK_ROUTE/1e9:.0f} GB/s", "0"],
         ["平均 H2D", f"{AVG_ALL/1e9:.0f} GB/s", f"{AVG_SEL/1e9:.0f} GB/s", "0"],
@@ -620,6 +625,7 @@ def build():
         ["假设", "本次取值", "若改变会怎样"],
         ["MFU", "有用 FLOPs /（3.6 PFLOPS × 末段热卡一步）", "有用 FLOPs 为因果平均、专家均衡"],
         ["HBM 额度", f"{gb(ROOM):.1f} GB = 384 − 状态 {gb(STATE):.2f} − 预留 24", "DP 变小则状态变大，卸载增加"],
+        ["H2D 落点", f"双缓冲 {gb(RELOAD_BUF):.1f} GB，驻留上限 {gb(RESIDENT):.1f} GB", "不留缓冲则取回数据没有 HBM 落点"],
         ["全保留", "分数、中间量、投影都保留", f"卸载 {gb(OFF_ALL):.0f} GB，MFU {MFU_ALL*100:.1f}%"],
         ["H2D 上限", "可摸高到节点内 D2D 3600 GB/s", "若只能到 160 GB/s，HCA 分数仍需重算"],
         ["峰值窗口", "单层字节 / 该算子反向时间", "反向按前向 2 倍"],
@@ -645,7 +651,7 @@ def build():
         ],
         [FWD_TIME, BWD_TIME, EXPOSED],
     )
-    hbm_route = ROOM - (
+    hbm_route = RESIDENT - (
         ACT["mHC 残差"] + ACT["CSA 压缩 KV"] + ACT["Indexer key"] + ACT["HCA 压缩 KV"]
         + ACT["注意力输出"] + ACT["Q latent"] + ACT["共享专家输入"]
     )
@@ -654,13 +660,14 @@ def build():
         [
             f"训练状态 {gb(STATE):.2f} GB",
             f"预留工作区 24 GB",
+            f"H2D 取回缓冲 {gb(RELOAD_BUF):.1f} GB",
             f"残差 {gb(ACT['mHC 残差']):.1f} GB",
             f"压缩 KV 与 key {gb(ACT['CSA 压缩 KV'] + ACT['Indexer key'] + ACT['HCA 压缩 KV']):.1f} GB",
             f"注意力输出等 {gb(ACT['注意力输出'] + ACT['Q latent'] + ACT['共享专家输入']):.1f} GB",
             f"路由专家输入 {gb(hbm_route):.1f} GB",
         ],
         [
-            STATE, RESERVE, ACT["mHC 残差"],
+            STATE, RESERVE, RELOAD_BUF, ACT["mHC 残差"],
             ACT["CSA 压缩 KV"] + ACT["Indexer key"] + ACT["HCA 压缩 KV"],
             ACT["注意力输出"] + ACT["Q latent"] + ACT["共享专家输入"],
             hbm_route,
@@ -668,12 +675,12 @@ def build():
     )
     text(s, 0.38, 5.70, 12.55, 1.15,
          f"一步时间按全保留、不重计算统计：前向 {FWD_TIME/STEP_ALL*100:.1f}%，反向 {BWD_TIME/STEP_ALL*100:.1f}%，暴露的梯度同步尾部 {EXPOSED/STEP_ALL*100:.1f}%。\n"
-         f"HBM 中激活额度占 {ROOM/HBM*100:.1f}%。激活额度里，留在卡上的路由专家输入约 {gb(hbm_route):.1f} GB，压缩 KV 与 Indexer key 留在 HBM，避免前端卡的高 H2D 峰值。",
+         f"HBM 激活额度 {gb(ROOM):.1f} GB 中，{gb(RELOAD_BUF):.1f} GB 留给 H2D 双缓冲，驻留激活上限 {gb(RESIDENT):.1f} GB。留在卡上的路由专家输入约 {gb(hbm_route):.1f} GB，压缩 KV 与 Indexer key 留在 HBM。",
          12)
 
     prs.save(OUT)
     print(f"saved {OUT}")
-    print(f"ROOM {gb(ROOM):.1f} TOTAL {gb(TOTAL_ACT):.1f} OFF {gb(OFF_ALL):.1f} MFU {MFU_ALL*100:.2f} PEAK {PEAK_HCA/1e9:.1f}")
+    print(f"ROOM {gb(ROOM):.1f} RESIDENT {gb(RESIDENT):.1f} BUF {gb(RELOAD_BUF):.1f} TOTAL {gb(TOTAL_ACT):.1f} OFF {gb(OFF_ALL):.1f} AVG {AVG_ALL/1e9:.1f} MFU {MFU_ALL*100:.2f}")
 
 
 if __name__ == "__main__":

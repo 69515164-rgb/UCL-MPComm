@@ -473,7 +473,7 @@ def table(slide, x, y, w, h, rows, widths, size=10):
             set_cell(tbl.cell(r, c), value, size, r == 0 or c == 0, WHITE if r == 0 else INK, fill)
 
 
-def pie(slide, x, y, w, h, labels, values):
+def pie(slide, x, y, w, h, labels, values, legend=True):
     data = CategoryChartData()
     data.categories = labels
     data.add_series("占比", values)
@@ -481,11 +481,12 @@ def pie(slide, x, y, w, h, labels, values):
         XL_CHART_TYPE.PIE, Inches(x), Inches(y), Inches(w), Inches(h), data
     ).chart
     chart.has_title = False
-    chart.has_legend = True
-    chart.legend.position = XL_LEGEND_POSITION.BOTTOM
-    chart.legend.include_in_layout = False
-    chart.legend.font.size = Pt(9)
-    chart.legend.font.name = FONT
+    chart.has_legend = legend
+    if legend:
+        chart.legend.position = XL_LEGEND_POSITION.BOTTOM
+        chart.legend.include_in_layout = False
+        chart.legend.font.size = Pt(9)
+        chart.legend.font.name = FONT
     plot = chart.plots[0]
     plot.has_data_labels = True
     plot.data_labels.show_percentage = True
@@ -812,7 +813,7 @@ def build():
     ]
     table(s, 0.22, 0.68, 12.9, 5.15, rows, [2.2, 5.5, 5.2], 11)
     text(s, 0.38, 6.00, 12.55, 0.85,
-         "本材料按 CP=4096、DP=256、EP=512、FSDP、8M 序列计算。模型、并行和集群字段见第 2 至第 4 页。后面三页给出 H2D 受限、参数预取平面和优化叠加。",
+         "本材料按 CP=4096、DP=256、EP=512、FSDP、8M 序列计算。模型、并行和集群字段见第 2 至第 4 页。后面几页给出 H2D 受限、参数预取平面、优化叠加和不可掩盖通信。",
          12)
 
     s = prs.slides.add_slide(blank)
@@ -927,6 +928,47 @@ def build():
          f"梯度同步降到 {SYNC_190:.2f} s，短于反向计算 {BWD_TIME:.2f} s，同步可以全部盖住。一步 {STEP_OPT5:.2f} s，MFU {MFU_OPT5*100:.1f}%。\n"
          f"从基线 {MFU_BASE*100:.1f}% 叠加到优化 5，MFU 到 {MFU_OPT5*100:.1f}%，共增加 {(MFU_OPT5-MFU_BASE)*100:.1f} 个百分点。优化 5 之后，一步时间回到末段卡的前向加反向计算。",
          12)
+
+    def exposed_parts(bw_ag):
+        need = MOE_SYNC + AG_MOE / bw_ag
+        return {
+            "HCA 反向窗口": N_HCA * max(0.0, need - 2 * LAST_ATTN_HCA),
+            "CSA 反向窗口": N_CSA * max(0.0, need - 2 * LAST_ATTN_CSA),
+            "步尾同步": max(0.0, RS_ATTN_CSA / BW_OUT - T_EMBED_BWD) + RS_EMB / BW_OUT,
+            "步首汇聚": AG_EMB / bw_ag + max(0.0, AG_ATTN_CSA / bw_ag - T_EMBED_FWD),
+        }
+
+    start_bus = AG_EMB / BW_D2D80 + max(0.0, AG_ATTN_CSA / BW_D2D80 - T_EMBED_FWD)
+    stages = [
+        ("基线", STEP_BASE, exposed_parts(BW_OUT)),
+        ("优化1", STEP_OPT1, exposed_parts(BW_OUT)),
+        ("优化2", STEP_OPT2, exposed_parts(BW_OUT)),
+        ("优化3", STEP_OPT3, exposed_parts(BW_D2D80)),
+        ("优化4", STEP_OPT4, {"同步尾部": TAIL_OPT4, "步首汇聚": start_bus}),
+        ("优化5", STEP_OPT5, {"步首汇聚": start_bus}),
+    ]
+
+    s = prs.slides.add_slide(blank)
+    chrome(s, 16, "基线和各档优化后，不可掩盖通信占一步的比例", foot)
+    rows = [["阶段", "一步时间", "不可掩盖通信", "占一步", "MFU"]]
+    for name, step, parts in stages:
+        exposed = sum(parts.values())
+        mfu = MODEL / (PEAK * step)
+        rows.append([name, f"{step:.2f} s", f"{exposed*1e3:.0f} ms", f"{exposed/step*100:.1f}%", f"{mfu*100:.1f}%"])
+    table(s, 0.22, 0.62, 12.88, 2.05, rows, [1.8, 2.4, 3.2, 2.6, 2.88], 10)
+    text(s, 0.28, 2.70, 12.7, 0.28,
+         "饼图是该档不可掩盖通信的构成。优化 1、2 与基线时间相同，一步变短后占比上升。优化 5 只剩步首嵌入汇聚。",
+         11)
+    for i, (name, step, parts) in enumerate(stages):
+        col, row = i % 3, i // 3
+        x = 0.20 + col * 4.35
+        y = 3.02 + row * 1.95
+        exposed = sum(parts.values())
+        detail = "，".join(f"{k} {v*1e3:.0f} ms" for k, v in parts.items() if v > 0)
+        text(s, x, y, 4.15, 0.36, f"{name} 占一步 {exposed/step*100:.1f}%\n{detail}", 9, True, NAVY, PP_ALIGN.CENTER)
+        labels = [k for k, v in parts.items() if v > 0]
+        values = [v for v in parts.values() if v > 0]
+        pie(s, x, y + 0.34, 4.15, 1.55, labels, values, legend=False)
 
     prs.save(OUT)
     print(f"saved {OUT}")

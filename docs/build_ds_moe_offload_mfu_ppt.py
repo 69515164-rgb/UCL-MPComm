@@ -6,7 +6,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from pptx import Presentation
+from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
+from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
@@ -338,6 +340,29 @@ def table(slide, x, y, w, h, rows, widths, size=10):
             set_cell(tbl.cell(r, c), value, size, r == 0 or c == 0, WHITE if r == 0 else INK, fill)
 
 
+def pie(slide, x, y, w, h, labels, values):
+    data = CategoryChartData()
+    data.categories = labels
+    data.add_series("占比", values)
+    chart = slide.shapes.add_chart(
+        XL_CHART_TYPE.PIE, Inches(x), Inches(y), Inches(w), Inches(h), data
+    ).chart
+    chart.has_title = False
+    chart.has_legend = True
+    chart.legend.position = XL_LEGEND_POSITION.BOTTOM
+    chart.legend.include_in_layout = False
+    chart.legend.font.size = Pt(9)
+    chart.legend.font.name = FONT
+    plot = chart.plots[0]
+    plot.has_data_labels = True
+    plot.data_labels.show_percentage = True
+    plot.data_labels.show_value = False
+    plot.data_labels.show_category_name = False
+    plot.data_labels.font.size = Pt(9)
+    plot.data_labels.font.name = FONT
+    return chart
+
+
 def card(slide, x, y, w, h, title, body, fill=TEAL_BG, title_color=TEAL):
     rect(slide, x, y, w, h, fill)
     text(slide, x + 0.12, y + 0.08, w - 0.22, 0.26, title, 12, True, title_color)
@@ -478,32 +503,36 @@ def build():
          12)
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 6, "反向流程：消费前 H2D 取回；未保留的激活在原位置重算", foot)
-    bwd = [
-        (0.28, "H2D 取回\n专家输入/中间量"),
-        (2.42, "MoE 反向\nCombine/Dispatch"),
-        (4.56, "H2D 取回\n注意力输出"),
-        (6.70, "注意力反向\n必要时重算分数"),
-        (8.84, "H2D 取回\n压缩 KV / key"),
-        (10.98, "RMSNorm\n残差反向"),
-    ]
-    for x, label in bwd:
-        box(s, x, 1.05, 1.78, 0.82, label, GOLD_BG, GOLD, 10)
-    for x in (2.06, 4.20, 6.34, 8.48, 10.62):
-        text(s, x, 1.28, 0.36, 0.30, "→", 14, True, RED, PP_ALIGN.CENTER)
+    chrome(s, 6, "反向取回与计算掩盖：H2D 在消费前完成，带宽由窗口决定", foot)
+    text(s, 0.38, 0.68, 12.5, 0.55,
+         "前向用 D2H 把激活写入 DRAM，反向用 H2D 取回。取回必须在消费算子开始前结束，并与前一段计算重叠。重叠窗口内搬完，搬运就不进入临界路径。",
+         12)
+    text(s, 0.38, 1.28, 1.5, 0.28, "计算", 11, True, NAVY)
+    rect(s, 1.90, 1.30, 4.30, 0.32, TEAL)
+    text(s, 1.95, 1.32, 4.20, 0.28, "上一层反向计算", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 6.30, 1.30, 3.40, 0.32, TEAL)
+    text(s, 6.35, 1.32, 3.30, 0.28, "本层反向消费", 10, True, WHITE, PP_ALIGN.CENTER)
+    text(s, 0.38, 1.72, 1.5, 0.28, "H2D 取回", 11, True, GOLD)
+    rect(s, 1.90, 1.74, 4.30, 0.32, GOLD)
+    text(s, 1.95, 1.76, 4.20, 0.28, "预取本层激活", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 6.30, 1.74, 3.40, 0.32, "C9A15B")
+    text(s, 6.35, 1.76, 3.30, 0.28, "消费已取回数据", 10, True, WHITE, PP_ALIGN.CENTER)
+    text(s, 9.85, 1.28, 3.05, 0.78, "取回时间 ≤ 重叠窗口\n则计算不等待 H2D", 11, False, INK)
+    text(s, 0.38, 2.20, 12.5, 0.85,
+         "带宽公式：所需带宽 = 搬运字节 / 可重叠窗口。峰值带宽 = 单层取回字节 / 该算子反向时间。平均带宽 = 单卡卸载总量 / 反向计算时间。\n"
+         f"本配置峰值：末段卡 HCA 分数 51.63 GB / 43.55 ms = {PEAK_HCA/1e9:.0f} GB/s。平均：卸载 {gb(OFF_ALL):.0f} GB / 反向 {BWD_TIME:.2f} s = {AVG_ALL/1e9:.0f} GB/s。",
+         12)
     rows = [
         ["反向消费点", "需要的激活", "已卸载则", "未保留则"],
-        ["专家 FFN 反向", "路由专家输入、SwiGLU 中间量", "H2D 取回", "由专家输入重算中间量"],
-        ["输出投影反向", "注意力输出、输出 latent", "H2D 取回", "重算输出 latent"],
-        ["CSA / HCA 反向", "压缩 KV、注意力分数", "H2D 取回", "Flash 路径重算分数"],
-        ["Indexer 反向", "Indexer key、Indexer 分数", "H2D 取回", "重算 Indexer 分数"],
-        ["Q 投影反向", "Q latent、Q 上投影", "H2D 取回", "由 latent 重算上投影"],
+        ["专家 FFN 反向", "路由专家输入、SwiGLU 中间量", "上一层计算期间 H2D 取回", "由专家输入重算中间量"],
+        ["CSA / HCA 反向", "压缩 KV、注意力分数", "上一层计算期间 H2D 取回", "重算分数"],
+        ["Indexer / Q 投影", "Indexer key 与分数、Q 上投影", "消费前 H2D 取回", "由保留输入重算"],
         ["层间残差", "mHC 残差", "留在 HBM，不走 H2D", "—"],
     ]
-    table(s, 0.28, 2.15, 12.75, 3.35, rows, [2.4, 3.7, 2.8, 3.85], 10)
+    table(s, 0.28, 3.20, 12.75, 2.35, rows, [2.4, 3.9, 3.5, 2.95], 10)
     text(s, 0.38, 5.70, 12.55, 1.15,
-         "H2D 必须在对应反向算子开始前完成。峰值带宽 = 单层取回字节 / 该算子反向窗口。\n"
-         "全保留时，末段卡 HCA 分数 51.63 GB 要在 43.55 ms 内取回，峰值 1186 GB/s。前端卡若卸载压缩 KV，窗口只有 2.84 ms，峰值 944 GB/s，所以压缩 KV 优先留在 HBM。",
+         "前向 D2H 同理：激活生成后写入 DRAM，窗口是后续计算时间。所需 D2H 带宽 = 单层卸载字节 / 后续计算时间。\n"
+         f"压缩 KV 优先留在 HBM。若前端卡卸载这 2.68 GB，窗口只有 2.84 ms，峰值会到 {PEAK_KV/1e9:.0f} GB/s。",
          12)
 
     s = prs.slides.add_slide(blank)
@@ -525,10 +554,13 @@ def build():
     ]
     for name, size, place, peak in placement:
         rows.append([name, f"{gb(size):.1f} GB", place, peak, "是"])
-    table(s, 0.22, 0.66, 12.9, 5.15, rows, [3.3, 1.8, 3.3, 2.3, 2.2], 10)
-    text(s, 0.38, 5.95, 12.55, 0.95,
-         f"HBM 激活额度 {gb(ROOM):.1f} GB。压缩 KV 留在 HBM，避免前端卡 944 GB/s 的取回峰值。卸载后峰值 H2D 为 {PEAK_HCA/1e9:.0f} GB/s，平均 {AVG_ALL/1e9:.0f} GB/s，对应 MFU {MFU_ALL*100:.1f}%。",
-         12)
+    table(s, 0.22, 0.66, 12.9, 4.35, rows, [3.3, 1.8, 3.3, 2.3, 2.2], 10)
+    text(s, 0.38, 5.12, 12.55, 1.75,
+         f"预留激活空间对账：HBM 384 GB = 训练状态 {gb(STATE):.2f} GB + 预留工作区 24 GB + 激活额度 {gb(ROOM):.1f} GB。\n"
+         f"全保留激活 {gb(TOTAL_ACT):.1f} GB。其中 {gb(ROOM):.1f} GB 留在激活额度内，超出部分进入 DRAM：{gb(TOTAL_ACT):.1f} − {gb(ROOM):.1f} = {gb(OFF_ALL):.1f} GB。\n"
+         f"激活额度内放置：残差 {gb(ACT['mHC 残差']):.1f}、CSA 压缩 KV {gb(ACT['CSA 压缩 KV']):.1f}、Indexer key {gb(ACT['Indexer key']):.1f}、注意力输出 {gb(ACT['注意力输出']):.1f}、路由专家输入 234.3 GB，其余小张量补齐。\n"
+         f"因此第 7 页的卸载总量能对上预留空间。峰值 H2D {PEAK_HCA/1e9:.0f} GB/s，平均 {AVG_ALL/1e9:.0f} GB/s，MFU {MFU_ALL*100:.1f}%。",
+         11)
 
     s = prs.slides.add_slide(blank)
     chrome(s, 8, "三种策略的空间、H2D 和 MFU", foot)
@@ -551,24 +583,36 @@ def build():
          12)
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 9, "FSDP 量化：每层汇聚 3.44 GB、21.5 ms，末段卡能掩盖，前端卡不能", foot)
+    chrome(s, 9, "FSDP 时序：末段卡能掩盖汇聚，前端卡和跨超节点 CP 不能", foot)
     rows = [
-        ["项目", "取值", "说明"],
-        ["分片范围", "DP=256，跨超节点", "注意力和本卡 4 个专家都切到 256 份"],
-        ["FSDP 前每卡参数", f"{P_LOCAL/1e9:.1f} B", f"其中注意力 {P_ATTN/1e9:.1f} B，本卡专家 {P_EXP/1e9:.1f} B"],
-        ["分片后每卡参数", f"{P_LOCAL/DP/1e9:.3f} B", f"训练状态约 {gb(STATE):.2f} GB"],
-        ["每层 all-gather", f"{gb(GATHER):.2f} GB", f"注意力 {gb(GATHER_ATTN):.2f} + 专家 {gb(GATHER_EXP):.2f} + 共享/路由 {gb(GATHER_SHARE):.2f}"],
-        ["汇聚时间", f"{GATHER/BW_OUT*1e3:.1f} ms", "节点间有效带宽 160 GB/s"],
-        ["前向汇聚合计", f"{L*GATHER/BW_OUT:.2f} s", f"前反向合计 {2*L*GATHER/BW_OUT:.2f} s"],
-        ["末段一层计算", f"{FWD_TIME/L*1e3:.1f} ms", "长于 21.5 ms，预取后能掩盖"],
-        ["前端一层计算", f"{EARLY['fwd']/L*1e3:.1f} ms", "短于 21.5 ms，前端卡会等待汇聚"],
-        ["梯度 reduce-scatter", f"{gb(RS):.0f} GB，{RS/BW_OUT:.2f} s", f"反向 {BWD_TIME:.2f} s，按桶重叠后只留尾部 {EXPOSED*1e3:.0f} ms"],
+        ["项目", "取值", "能否掩盖"],
+        ["每层 all-gather", f"{gb(GATHER):.2f} GB，{GATHER/BW_OUT*1e3:.1f} ms", "对比一层计算时间"],
+        ["末段一层计算", f"{FWD_TIME/L*1e3:.1f} ms", "能，预取下一层参数"],
+        ["前端一层计算", f"{EARLY['fwd']/L*1e3:.1f} ms", "不能，短于 21.5 ms"],
+        ["reduce-scatter", f"{gb(RS):.0f} GB，{RS/BW_OUT:.2f} s", f"反向 {BWD_TIME:.2f} s，按桶重叠"],
+        ["前反向汇聚合计", f"{2*L*GATHER/BW_OUT:.2f} s", "末段卡上与计算重叠"],
     ]
-    table(s, 0.22, 0.66, 12.9, 5.05, rows, [2.5, 4.3, 6.1], 10)
-    text(s, 0.38, 5.85, 12.55, 1.05,
-         f"集群一步由末段热卡决定，末段一层 {FWD_TIME/L*1e3:.1f} ms 可以盖住 FSDP 汇聚。前端一层只有 {EARLY['fwd']/L*1e3:.1f} ms，盖不住 21.5 ms。前端卡的等待不拉长集群一步，但会形成空等。\n"
-         f"CP 压缩 KV 汇聚 {gb(CP_BYTES):.2f} GB，跨超节点约 {CP_BYTES/BW_OUT*1e3:.1f} ms。末段 CSA 前向 {LAST['t_csa']*1e3:.1f} ms 能盖住，前端 CSA 前向 {EARLY['t_csa']*1e3:.1f} ms 盖不住。EP 在节点内约 {EP_BYTES/BW_IN*1e3:.1f} ms，可被 MoE 计算盖住。",
-         11)
+    table(s, 0.28, 0.66, 12.75, 2.15, rows, [2.6, 4.3, 5.85], 10)
+    text(s, 0.38, 2.92, 2.2, 0.26, "末段卡", 11, True, NAVY)
+    rect(s, 2.50, 2.94, 6.40, 0.30, TEAL)
+    text(s, 2.55, 2.96, 6.30, 0.26, f"一层计算 {FWD_TIME/L*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 2.50, 3.30, 2.70, 0.30, GOLD)
+    text(s, 2.55, 3.32, 2.60, 0.26, f"预取汇聚 {GATHER/BW_OUT*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    text(s, 9.10, 2.94, 3.70, 0.66, "汇聚短于计算\n末段卡可以掩盖", 11, False, INK)
+    text(s, 0.38, 3.72, 2.2, 0.26, "前端卡", 11, True, NAVY)
+    rect(s, 2.50, 3.74, 2.30, 0.30, TEAL)
+    text(s, 2.55, 3.76, 2.20, 0.26, f"一层 {EARLY['fwd']/L*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 2.50, 4.10, 2.70, 0.30, GOLD)
+    text(s, 2.55, 4.12, 2.60, 0.26, f"汇聚 {GATHER/BW_OUT*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 5.30, 4.10, 0.70, 0.30, RED)
+    text(s, 5.32, 4.12, 0.66, 0.26, "等待", 10, True, WHITE, PP_ALIGN.CENTER)
+    text(s, 9.10, 3.74, 3.70, 0.66, "汇聚长于计算\n前端卡掩盖不住", 11, False, INK)
+    text(s, 0.38, 4.58, 12.55, 2.25,
+         "掩盖条件：通信时间 ≤ 可重叠的计算时间。FSDP 在本层计算期间预取下一层参数。\n"
+         f"无法掩盖的通信有两处。第一，前端卡 FSDP 汇聚：一层只有 {EARLY['fwd']/L*1e3:.1f} ms，汇聚要 {GATHER/BW_OUT*1e3:.1f} ms，因为 CP=4096 后每卡只有 {T} token，前端层计算变短。\n"
+         f"第二，前端卡 CP 压缩 KV 汇聚：{gb(CP_BYTES):.2f} GB 跨超节点约 {CP_BYTES/BW_OUT*1e3:.1f} ms，前端 CSA 前向只有 {EARLY['t_csa']*1e3:.1f} ms。原因是 CP=4096 超出 1024 卡超节点，汇聚改走 160 GB/s。\n"
+         f"末段卡可以掩盖这两项：一层 {FWD_TIME/L*1e3:.1f} ms，CSA 前向 {LAST['t_csa']*1e3:.1f} ms。EP 在节点内约 {EP_BYTES/BW_IN*1e3:.1f} ms，可被 MoE 盖住。集群一步仍由末段热卡决定。",
+         12)
 
     s = prs.slides.add_slide(blank)
     chrome(s, 10, "口径与假设", foot)
@@ -586,6 +630,45 @@ def build():
     table(s, 0.22, 0.68, 12.9, 5.15, rows, [2.2, 5.5, 5.2], 11)
     text(s, 0.38, 6.00, 12.55, 0.85,
          "本材料按 CP=4096、DP=256、EP=1024、FSDP、8M 序列计算。模型、并行和集群字段见第 2 至第 4 页。",
+         12)
+
+    s = prs.slides.add_slide(blank)
+    chrome(s, 11, "一步时间和 HBM 空间的构成", foot)
+    text(s, 0.45, 0.68, 6.0, 0.30, f"一步时间 {STEP_ALL:.2f} s", 14, True, NAVY)
+    text(s, 6.90, 0.68, 6.0, 0.30, "单卡 HBM 384 GB", 14, True, NAVY)
+    pie(
+        s, 0.25, 1.00, 6.20, 4.55,
+        [
+            f"前向 {FWD_TIME:.2f} s",
+            f"反向 {BWD_TIME:.2f} s",
+            f"暴露通信 {EXPOSED*1e3:.0f} ms",
+        ],
+        [FWD_TIME, BWD_TIME, EXPOSED],
+    )
+    hbm_route = ROOM - (
+        ACT["mHC 残差"] + ACT["CSA 压缩 KV"] + ACT["Indexer key"] + ACT["HCA 压缩 KV"]
+        + ACT["注意力输出"] + ACT["Q latent"] + ACT["共享专家输入"]
+    )
+    pie(
+        s, 6.70, 1.00, 6.20, 4.55,
+        [
+            f"训练状态 {gb(STATE):.2f} GB",
+            f"预留工作区 24 GB",
+            f"残差 {gb(ACT['mHC 残差']):.1f} GB",
+            f"压缩 KV 与 key {gb(ACT['CSA 压缩 KV'] + ACT['Indexer key'] + ACT['HCA 压缩 KV']):.1f} GB",
+            f"注意力输出等 {gb(ACT['注意力输出'] + ACT['Q latent'] + ACT['共享专家输入']):.1f} GB",
+            f"路由专家输入 {gb(hbm_route):.1f} GB",
+        ],
+        [
+            STATE, RESERVE, ACT["mHC 残差"],
+            ACT["CSA 压缩 KV"] + ACT["Indexer key"] + ACT["HCA 压缩 KV"],
+            ACT["注意力输出"] + ACT["Q latent"] + ACT["共享专家输入"],
+            hbm_route,
+        ],
+    )
+    text(s, 0.38, 5.70, 12.55, 1.15,
+         f"一步时间按全保留、不重计算统计：前向 {FWD_TIME/STEP_ALL*100:.1f}%，反向 {BWD_TIME/STEP_ALL*100:.1f}%，暴露的梯度同步尾部 {EXPOSED/STEP_ALL*100:.1f}%。\n"
+         f"HBM 中激活额度占 {ROOM/HBM*100:.1f}%。激活额度里，留在卡上的路由专家输入约 {gb(hbm_route):.1f} GB，压缩 KV 与 Indexer key 留在 HBM，避免前端卡的高 H2D 峰值。",
          12)
 
     prs.save(OUT)

@@ -343,6 +343,32 @@ STEP_OPT2, MFU_OPT2 = mfu_with(EXPOSED_PARAM, 0.0)
 STEP_OPT3, MFU_OPT3 = mfu_with(EXPOSED_BUS, 0.0)
 STEP_BUS_SEL, MFU_BUS_SEL = mfu_with(EXPOSED_BUS, TIME_SEL)
 STEP_BUS_FULL, MFU_BUS_FULL = mfu_with(EXPOSED_BUS, TIME_FULL)
+BW_CM = 200e9 * 0.95
+
+
+def grad_sync_time(bw_param):
+    ar = (
+        2 * (EXP_PER_SN - 1) / EXP_PER_SN * EXP_GRAD / BW_IN
+        + 2 * (3 / 4) * EXP_GRAD / bw_param
+    )
+    moe = L * (RS_MOE / bw_param + ar)
+    attn = N_CSA * RS_ATTN_CSA / bw_param + N_HCA * RS_ATTN_HCA / bw_param
+    emb = 2 * RS_EMB / bw_param
+    return moe + attn + emb, ar
+
+
+def pipe_step(bw_param):
+    sync, ar = grad_sync_time(bw_param)
+    start = AG_EMB / BW_D2D80 + max(0.0, AG_ATTN_CSA / BW_D2D80 - T_EMBED_FWD)
+    bwd_wall = max(BWD_TIME, sync)
+    step = FWD_TIME + bwd_wall + start
+    return step, MODEL / (PEAK * step), sync, ar, max(0.0, sync - BWD_TIME)
+
+
+SYNC_160, AR_160 = grad_sync_time(BW_OUT)
+SYNC_190, AR_190 = grad_sync_time(BW_CM)
+STEP_OPT4, MFU_OPT4, _, _, TAIL_OPT4 = pipe_step(BW_OUT)
+STEP_OPT5, MFU_OPT5, _, _, TAIL_OPT5 = pipe_step(BW_CM)
 
 
 def rgb(value):
@@ -883,27 +909,23 @@ def build():
          12)
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 15, "优化叠加：从全部重计算到激活卸载和参数预取", foot)
+    chrome(s, 15, "优化叠加：重计算、卸载、预取和梯度同步", foot)
     rows = [
-        ["阶段", "做法", "重计算", "激活加载", "参数预取", "一步时间", "MFU"],
-        ["基线", "全部重计算", f"{TIME_FULL:.2f} s", "不取回", "参数面 160 GB/s", f"{STEP_BASE:.2f} s", f"{MFU_BASE*100:.1f}%"],
-        ["优化 1", "H2D 选择性重计算", f"{TIME_H2D:.2f} s", "200 GB/s × 80%", "参数面 160 GB/s", f"{STEP_OPT1:.2f} s", f"{MFU_OPT1*100:.1f}%"],
-        ["优化 2", "在网 cache + L1.5 卸载激活", "0", "D2D × 80%", "参数面 160 GB/s", f"{STEP_OPT2:.2f} s", f"{MFU_OPT2*100:.1f}%"],
-        ["优化 3", "再卸载 FSDP 参数", "0", "D2D × 80%", "D2D × 80%", f"{STEP_OPT3:.2f} s", f"{MFU_OPT3*100:.1f}%"],
+        ["阶段", "做法", "一步时间", "MFU", "相对上一档"],
+        ["基线", "全部重计算，参数预取走参数面 160 GB/s", f"{STEP_BASE:.2f} s", f"{MFU_BASE*100:.1f}%", "—"],
+        ["优化 1", "H2D 160 GB/s，只重算超带宽的激活", f"{STEP_OPT1:.2f} s", f"{MFU_OPT1*100:.1f}%", f"+{(MFU_OPT1-MFU_BASE)*100:.1f}"],
+        ["优化 2", "在网 cache + L1.5 卸载激活，取回走 D2D 80%", f"{STEP_OPT2:.2f} s", f"{MFU_OPT2*100:.1f}%", f"+{(MFU_OPT2-MFU_OPT1)*100:.1f}"],
+        ["优化 3", "FSDP 参数预取改走 D2D 80%", f"{STEP_OPT3:.2f} s", f"{MFU_OPT3*100:.1f}%", f"+{(MFU_OPT3-MFU_OPT2)*100:.1f}"],
+        ["优化 4", "用后续层反向计算掩盖梯度同步", f"{STEP_OPT4:.2f} s", f"{MFU_OPT4*100:.1f}%", f"+{(MFU_OPT4-MFU_OPT3)*100:.1f}"],
+        ["优化 5", "参数面梯度同步按 200 GB/s × 95%", f"{STEP_OPT5:.2f} s", f"{MFU_OPT5*100:.1f}%", f"+{(MFU_OPT5-MFU_OPT4)*100:.1f}"],
     ]
-    table(s, 0.18, 0.70, 12.95, 2.35, rows, [1.3, 3.3, 1.5, 2.0, 2.15, 1.4, 1.3], 10)
-    rows = [
-        ["叠加", "相对上一阶段", "MFU 变化", "这一档拿到的收益"],
-        ["基线", "全部重计算，预取走参数面", f"{MFU_BASE*100:.1f}%", "重计算时间进入一步"],
-        ["优化 1", "只重算峰值超过 160 GB/s 的激活", f"+{(MFU_OPT1-MFU_BASE)*100:.1f} 个百分点", "保留低峰值激活，少做一部分重计算"],
-        ["优化 2", "激活改走在网 cache 和 L1.5，按 D2D 取回", f"+{(MFU_OPT2-MFU_OPT1)*100:.1f} 个百分点", "HCA 分数和 MoE 中间量不再重算"],
-        ["优化 3", "FSDP 参数也走在网 cache 和 L1.5", f"+{(MFU_OPT3-MFU_OPT2)*100:.1f} 个百分点", "参数预取从参数面改到总线平面"],
-    ]
-    table(s, 0.18, 3.22, 12.95, 2.15, rows, [1.5, 4.5, 2.3, 4.65], 10)
-    text(s, 0.32, 5.55, 12.7, 1.30,
-         f"四档都按 EP=512、末段热卡、有用 FLOPs {MODEL/1e15:.2f} PFLOP 计算。D2D 有效带宽 = 4 TB/s × 80% = {BW_D2D80/1e9:.0f} GB/s。\n"
-         f"从基线 {MFU_BASE*100:.1f}% 叠加到优化 3，MFU 到 {MFU_OPT3*100:.1f}%，共增加 {(MFU_OPT3-MFU_BASE)*100:.1f} 个百分点。\n"
-         "优化 2 消除重计算后，剩下的缺口主要是末段卡计算时间，以及参数面梯度同步盖不住的反向窗口。优化 3 只缩短参数预取，梯度同步仍走参数面。",
+    table(s, 0.22, 0.66, 12.88, 3.15, rows, [1.4, 6.3, 1.7, 1.5, 1.98], 10)
+    text(s, 0.32, 3.95, 12.7, 2.85,
+         f"优化 4：梯度同步不再卡在本层 attention 反向窗口，而是和第 i-1 层及更早的反向计算重叠，优化器前再等待。参数面仍按 160 GB/s。\n"
+         f"这时 61 层梯度同步合计 {SYNC_160:.2f} s，反向计算 {BWD_TIME:.2f} s，同步多出 {TAIL_OPT4*1e3:.0f} ms。一步 {STEP_OPT4:.2f} s，MFU {MFU_OPT4*100:.1f}%。\n"
+         f"优化 5：AI CM 把参数面有效吞吐提到 200 GB/s × 95% = {BW_CM/1e9:.0f} GB/s。只改梯度同步里走参数面的部分，专家归约的节点内一段仍走 D2D。\n"
+         f"梯度同步降到 {SYNC_190:.2f} s，短于反向计算 {BWD_TIME:.2f} s，同步可以全部盖住。一步 {STEP_OPT5:.2f} s，MFU {MFU_OPT5*100:.1f}%。\n"
+         f"从基线 {MFU_BASE*100:.1f}% 叠加到优化 5，MFU 到 {MFU_OPT5*100:.1f}%，共增加 {(MFU_OPT5-MFU_BASE)*100:.1f} 个百分点。优化 5 之后，一步时间回到末段卡的前向加反向计算。",
          12)
 
     prs.save(OUT)
@@ -913,6 +935,8 @@ def build():
     print(f"HCA_EXPOSE {HCA_BWD_EXPOSE*1e3:.2f} x{N_HCA} CSA_EXPOSE {CSA_BWD_EXPOSE*1e3:.2f} MOE_EXPOSE {MOE_BWD_EXPOSE*1e3:.2f} START {EXPOSE_START*1e3:.1f} END {EXPOSE_END*1e3:.1f}")
     print(f"FWD hide attn {AG_MOE/BW_OUT:.4f} < HCA {LAST_ATTN_HCA:.4f} moe {AG_ATTN_CSA/BW_OUT:.4f} < {LAST_MOE:.4f}")
     print(f"BWD moe need {MOE_BWD_NEED_HCA*1e3:.1f} window {2*LAST_MOE*1e3:.1f} hca need {HCA_BWD_NEED*1e3:.1f} window {2*LAST_ATTN_HCA*1e3:.1f}")
+    print(f"OPT4 step {STEP_OPT4:.3f} MFU {MFU_OPT4*100:.2f} sync {SYNC_160:.3f} tail {TAIL_OPT4*1e3:.1f}")
+    print(f"OPT5 step {STEP_OPT5:.3f} MFU {MFU_OPT5*100:.2f} sync {SYNC_190:.3f} tail {TAIL_OPT5*1e3:.1f}")
 
 
 if __name__ == "__main__":

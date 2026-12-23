@@ -190,13 +190,43 @@ AG_FWD = AG_EMB + L * GATHER + AG_EMB
 AG_BWD = AG_EMB + L * GATHER + AG_EMB
 T_EMBED_FWD = bound(gemm(T, H, VOCAB), ETA_GEMM, gemm_bytes(T, H, VOCAB), BW_OUT)
 T_EMBED_BWD = 2 * T_EMBED_FWD
-# Step-boundary tails on the critical rank: first embed AG, layer-1 AG that
-# embedding forward cannot cover, last-layer RS left after embed backward, and embed RS.
-EXPOSE_START = AG_EMB / BW_OUT + max(0.0, GATHER / BW_OUT - T_EMBED_FWD)
-EXPOSE_END = max(0.0, RS_LAYER / BW_OUT - T_EMBED_BWD) + RS_EMB / BW_OUT
-EXPOSED = EXPOSE_START + EXPOSE_END
+T_ELEM = (2 * T * H * 2 * B) / avail(BW_OUT)
+# Two FSDP units per layer: attention weights, then MoE weights
+# (router, shared expert, and the local 4 routed experts).
+AG_ATTN_CSA = P_CSA * AG_BYTES
+AG_ATTN_HCA = P_HCA * AG_BYTES
+AG_MOE = GATHER_EXP + GATHER_SHARE
+RS_ATTN_CSA = P_CSA * RS_BYTES
+RS_ATTN_HCA = P_HCA * RS_BYTES
+RS_MOE = (EXP * 3 * H * INTER + 3 * H * INTER + H * E) * RS_BYTES
+LAST_ATTN_CSA = LAST["t_csa"] + T_ELEM
+LAST_ATTN_HCA = LAST["t_hca"] + T_ELEM
+LAST_MOE = LAST["t_moe"]
+EARLY_ATTN_CSA = EARLY["t_csa"] + T_ELEM
+EARLY_ATTN_HCA = EARLY["t_hca"] + T_ELEM
+EARLY_MOE = EARLY["t_moe"]
 EXP_REP = 4
 EXP_AR_LAYER = 2 * (EXP_REP - 1) / EXP_REP * (EXP * 3 * H * INTER) * RS_BYTES / BW_OUT
+MOE_SYNC = RS_MOE / BW_OUT + EXP_AR_LAYER
+# Backward attention window must finish this layer's MoE sync and prefetch
+# the previous layer's MoE weights. HCA attention backward is the tight window.
+HCA_BWD_NEED = MOE_SYNC + AG_MOE / BW_OUT
+CSA_BWD_NEED = MOE_SYNC + AG_MOE / BW_OUT
+HCA_BWD_EXPOSE = max(0.0, HCA_BWD_NEED - 2 * LAST_ATTN_HCA)
+CSA_BWD_EXPOSE = max(0.0, CSA_BWD_NEED - 2 * LAST_ATTN_CSA)
+MOE_BWD_NEED_CSA = RS_ATTN_CSA / BW_OUT + AG_ATTN_CSA / BW_OUT
+MOE_BWD_NEED_HCA = RS_ATTN_HCA / BW_OUT + AG_ATTN_HCA / BW_OUT
+MOE_BWD_EXPOSE = max(0.0, max(MOE_BWD_NEED_CSA, MOE_BWD_NEED_HCA) - 2 * LAST_MOE)
+# Layer 1 is taken as CSA, so every HCA attention-backward window also prefetches
+# the preceding layer's MoE weights.
+EXPOSE_HCA = N_HCA * HCA_BWD_EXPOSE
+EXPOSE_CSA = N_CSA * CSA_BWD_EXPOSE
+EXPOSE_MOE_BWD = L * MOE_BWD_EXPOSE
+# Step start: embedding AG, then layer-1 attention AG that embedding forward cannot cover.
+EXPOSE_START = AG_EMB / BW_OUT + max(0.0, AG_ATTN_CSA / BW_OUT - T_EMBED_FWD)
+# Step end: layer-1 attention RS left after embedding backward, then embedding RS.
+EXPOSE_END = max(0.0, RS_ATTN_CSA / BW_OUT - T_EMBED_BWD) + RS_EMB / BW_OUT
+EXPOSED = EXPOSE_START + EXPOSE_END + EXPOSE_HCA + EXPOSE_CSA + EXPOSE_MOE_BWD
 DENSE_LAYER_GRAD = (P_ATTN + P_ROUTER + P_SHARED) / L * RS_BYTES
 CP_INTRA = DENSE_LAYER_GRAD / BW_IN
 CP_INTER = 2 * (3 / 4) * (DENSE_LAYER_GRAD / 1024) / BW_OUT
@@ -629,57 +659,64 @@ def build():
     table(s, 0.28, 1.10, 12.75, 2.55, rows, [3.3, 2.7, 3.15, 3.6], 10)
     rows = [
         ["阶段", "集合通信", "数据格式", "单卡通信量", "160 GB/s 时间"],
-        ["前向，每层一次", "AllGather 参数", "FP16，2 字节", f"{gb(GATHER):.2f} GB", f"{GATHER/BW_OUT*1e3:.1f} ms"],
-        ["前向，61 层合计", "AllGather 参数", "FP16", f"{gb(L*GATHER):.1f} GB", f"{L*GATHER/BW_OUT:.2f} s"],
-        ["反向，每层再一次", "AllGather 参数", "FP16，2 字节", f"{gb(GATHER):.2f} GB", f"{GATHER/BW_OUT*1e3:.1f} ms"],
-        ["反向，61 层合计", "AllGather 参数", "FP16", f"{gb(L*GATHER):.1f} GB", f"{L*GATHER/BW_OUT:.2f} s"],
+        ["前向，attention 一次", "AllGather 参数", "FP16，2 字节", f"CSA {gb(AG_ATTN_CSA):.2f} / HCA {gb(AG_ATTN_HCA):.2f} GB", f"{AG_ATTN_CSA/BW_OUT*1e3:.1f} / {AG_ATTN_HCA/BW_OUT*1e3:.1f} ms"],
+        ["前向，MoE 一次", "AllGather 参数", "FP16，2 字节", f"{gb(AG_MOE):.2f} GB", f"{AG_MOE/BW_OUT*1e3:.1f} ms"],
+        ["前向，61 层合计", "两次 AllGather", "FP16", f"{gb(L*GATHER):.1f} GB", f"{L*GATHER/BW_OUT:.2f} s"],
+        ["反向，每层再两次", "AllGather 参数", "FP16，2 字节", f"attention 与 MoE 各一次", f"{(GATHER)/BW_OUT*1e3:.1f} ms"],
+        ["反向，61 层合计", "两次 AllGather", "FP16", f"{gb(L*GATHER):.1f} GB", f"{L*GATHER/BW_OUT:.2f} s"],
         ["反向，梯度同步", "ReduceScatter", "FP32，4 字节", f"{gb(RS):.1f} GB", f"{RS/BW_OUT:.2f} s"],
         ["嵌入 / 输出头，各一次", "AG FP16，RS FP32", "2 字节 / 4 字节", f"AG {gb(AG_EMB):.2f} GB，RS {gb(RS_EMB):.2f} GB", f"AG {AG_EMB/BW_OUT*1e3:.1f} ms"],
     ]
     table(s, 0.28, 3.78, 12.75, 2.35, rows, [2.7, 2.3, 2.3, 3.15, 2.3], 10)
     text(s, 0.32, 6.22, 12.7, 0.72,
-         f"每层汇聚 = 平均注意力 {gb(GATHER_ATTN):.2f} + 本卡专家 {gb(GATHER_EXP):.2f} + 共享专家和路由 {gb(GATHER_SHARE):.2f} = {gb(GATHER):.2f} GB。"
-         f"CSA 层 {gb(GATHER_CSA):.2f} GB，HCA 层 {gb(GATHER_HCA):.2f} GB。\n"
+         f"每层前向分两次汇聚：attention 权重 CSA {gb(AG_ATTN_CSA):.2f} GB、HCA {gb(AG_ATTN_HCA):.2f} GB；"
+         f"MoE 权重 = 本卡专家 {gb(GATHER_EXP):.2f} + 共享专家和路由 {gb(GATHER_SHARE):.2f} = {gb(AG_MOE):.2f} GB。\n"
          f"前向 AllGather 覆盖全部参数，共 {gb(AG_FWD):.1f} GB；反向再汇聚一次，又是 {gb(AG_BWD):.1f} GB，两次都是 FP16。"
          f"ReduceScatter 只在反向做一次，字节 = 参数量 × 4 = {gb(RS):.1f} GB。"
          f"分片状态 = FP16 参数 2 + FP32 梯度 4 + FP32 主权重、动量、方差 12 = 18 字节/参数。",
          11)
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 10, "FSDP 时序：前向、反向各一次 FP16 汇聚，反向再做 FP32 同步", foot)
-    text(s, 0.32, 0.60, 12.7, 0.36,
-         "掩盖条件：通信时间不超过可重叠的计算时间。同一条节点间链路按 160 GB/s 串行估算。前向只做参数汇聚；反向先汇聚参数，算出 FP32 梯度后再 ReduceScatter。",
+    chrome(s, 10, "FSDP 时序：attention 与 MoE 分开汇聚，按各自计算窗口判断掩盖", foot)
+    text(s, 0.32, 0.58, 12.7, 0.40,
+         "每层前向、反向各做两次 FP16 AllGather。attention 汇聚与上一层 MoE 重叠，MoE 汇聚与本层 attention 重叠。节点间链路按 160 GB/s 串行。MoE 汇聚含路由、共享专家和本卡 4 个专家。",
          12)
-    text(s, 0.32, 1.00, 1.7, 0.24, "前向末段卡", 11, True, NAVY)
-    rect(s, 2.10, 1.02, 6.20, 0.26, TEAL)
-    text(s, 2.15, 1.03, 6.10, 0.24, f"第 i 层前向 {FWD_TIME/L*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
-    rect(s, 2.10, 1.32, 2.55, 0.26, GOLD)
-    text(s, 2.15, 1.33, 2.45, 0.24, f"预取第 i+1 层 AG {GATHER/BW_OUT*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
-    text(s, 8.50, 1.02, 4.4, 0.54, "算完释放第 i 层完整权重\n下一层开始前权重必须到齐", 11, False, INK)
-    text(s, 0.32, 1.68, 1.7, 0.24, "反向末段卡", 11, True, NAVY)
-    rect(s, 2.10, 1.70, 6.20, 0.26, TEAL)
-    text(s, 2.15, 1.71, 6.10, 0.24, f"第 i 层反向 {BWD_TIME/L*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
-    rect(s, 2.10, 2.00, 1.70, 0.26, GOLD)
-    text(s, 2.12, 2.01, 1.66, 0.24, f"AG i-1 {GATHER/BW_OUT*1e3:.1f}", 10, True, WHITE, PP_ALIGN.CENTER)
-    rect(s, 3.90, 2.00, 2.15, 0.26, "8C4A12")
-    text(s, 3.92, 2.01, 2.11, 0.24, f"RS i+1 {RS_LAYER/BW_OUT*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
-    rect(s, 6.15, 2.00, 1.55, 0.26, RED)
-    text(s, 6.17, 2.01, 1.51, 0.24, f"专家归约 {EXP_AR_LAYER*1e3:.1f}", 10, True, WHITE, PP_ALIGN.CENTER)
-    text(s, 8.50, 1.70, 4.4, 0.54, f"反向链路合计 {GATHER/BW_OUT*1e3 + RS_LAYER/BW_OUT*1e3 + EXP_AR_LAYER*1e3:.1f} ms\n短于一层反向 {BWD_TIME/L*1e3:.1f} ms", 11, False, INK)
+    text(s, 0.28, 1.02, 2.15, 0.22, "末段卡前向 HCA", 11, True, NAVY)
+    rect(s, 2.50, 1.02, 3.15, 0.24, TEAL)
+    text(s, 2.52, 1.03, 3.11, 0.22, f"HCA attention {LAST_ATTN_HCA*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 5.75, 1.02, 2.55, 0.24, TEAL)
+    text(s, 5.77, 1.03, 2.51, 0.22, f"MoE {LAST_MOE*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 2.50, 1.30, 1.70, 0.24, GOLD)
+    text(s, 2.52, 1.31, 1.66, 0.22, f"MoE AG {AG_MOE/BW_OUT*1e3:.1f}", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 5.75, 1.30, 1.85, 0.24, GOLD)
+    text(s, 5.77, 1.31, 1.81, 0.22, f"下层 Attn AG {AG_ATTN_CSA/BW_OUT*1e3:.1f}", 10, True, WHITE, PP_ALIGN.CENTER)
+    text(s, 8.50, 1.02, 4.4, 0.50, "两段都短于对应计算\n末段卡前向可以掩盖", 11, False, INK)
+    text(s, 0.28, 1.60, 2.15, 0.22, "末段卡反向 HCA", 11, True, NAVY)
+    rect(s, 2.50, 1.60, 2.55, 0.24, TEAL)
+    text(s, 2.52, 1.61, 2.51, 0.22, f"MoE 反向 {2*LAST_MOE*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 5.15, 1.60, 3.15, 0.24, TEAL)
+    text(s, 5.17, 1.61, 3.11, 0.22, f"HCA attention 反向 {2*LAST_ATTN_HCA*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 2.50, 1.88, 2.40, 0.24, GOLD)
+    text(s, 2.52, 1.89, 2.36, 0.22, f"Attn RS+AG {MOE_BWD_NEED_HCA*1e3:.1f}", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 5.15, 1.88, 3.15, 0.24, RED)
+    text(s, 5.17, 1.89, 3.11, 0.22, f"MoE 同步+预取 {HCA_BWD_NEED*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    text(s, 8.50, 1.60, 4.4, 0.50, f"HCA attention 反向短于 {HCA_BWD_NEED*1e3:.1f} ms\n每层露出 {HCA_BWD_EXPOSE*1e3:.1f} ms", 11, False, INK)
     rows = [
-        ["位置", "计算窗口", "要重叠的通信", "末段卡"],
-        ["前向一层", f"{FWD_TIME/L*1e3:.1f} ms", f"下一层 FP16 AG {GATHER/BW_OUT*1e3:.1f} ms", "可以掩盖"],
-        ["反向一层", f"{BWD_TIME/L*1e3:.1f} ms", f"AG {GATHER/BW_OUT*1e3:.1f} + RS {RS_LAYER/BW_OUT*1e3:.1f} + 专家归约 {EXP_AR_LAYER*1e3:.1f} ms", "可以掩盖"],
-        ["步首嵌入", f"前向 {T_EMBED_FWD*1e3:.1f} ms", f"嵌入 AG {AG_EMB/BW_OUT*1e3:.1f} ms，第 1 层 AG {GATHER/BW_OUT*1e3:.1f} ms", f"露出 {EXPOSE_START*1e3:.1f} ms"],
-        ["步尾嵌入", f"反向 {T_EMBED_BWD*1e3:.1f} ms", f"末层 RS {RS_LAYER/BW_OUT*1e3:.1f} ms，嵌入 RS {RS_EMB/BW_OUT*1e3:.1f} ms", f"露出 {EXPOSE_END*1e3:.1f} ms"],
-        ["前端卡前向", f"{EARLY['fwd']/L*1e3:.1f} ms", f"FP16 AG {GATHER/BW_OUT*1e3:.1f} ms", "该卡等待，不决定集群一步"],
+        ["窗口", "末段卡计算", "要重叠的通信", "末段卡"],
+        ["前向 attention", f"CSA {LAST_ATTN_CSA*1e3:.1f} / HCA {LAST_ATTN_HCA*1e3:.1f} ms", f"本层 MoE AG {AG_MOE/BW_OUT*1e3:.1f} ms", "可以掩盖"],
+        ["前向 MoE", f"{LAST_MOE*1e3:.1f} ms", f"下一层 attention AG {AG_ATTN_CSA/BW_OUT*1e3:.1f} / {AG_ATTN_HCA/BW_OUT*1e3:.1f} ms", "可以掩盖"],
+        ["反向 MoE", f"{2*LAST_MOE*1e3:.1f} ms", f"attention RS+AG {MOE_BWD_NEED_CSA*1e3:.1f} / {MOE_BWD_NEED_HCA*1e3:.1f} ms", "可以掩盖"],
+        ["反向 CSA attention", f"{2*LAST_ATTN_CSA*1e3:.1f} ms", f"MoE RS+专家归约+预取 {CSA_BWD_NEED*1e3:.1f} ms", "可以掩盖" if CSA_BWD_EXPOSE == 0 else f"露出 {CSA_BWD_EXPOSE*1e3:.1f} ms"],
+        ["反向 HCA attention", f"{2*LAST_ATTN_HCA*1e3:.1f} ms", f"MoE RS+专家归约+预取 {HCA_BWD_NEED*1e3:.1f} ms", f"每层露出 {HCA_BWD_EXPOSE*1e3:.1f} ms"],
+        ["前端卡前向", f"attention {EARLY_ATTN_CSA*1e3:.1f} ms，MoE {EARLY_MOE*1e3:.1f} ms", f"MoE AG {AG_MOE/BW_OUT*1e3:.1f} ms 长于 attention", "该卡等待，不决定集群一步"],
     ]
-    table(s, 0.28, 2.42, 12.75, 2.35, rows, [2.1, 2.5, 5.55, 2.6], 10)
-    text(s, 0.32, 4.90, 12.7, 1.95,
-         f"稠密参数的 CP 梯度归约按超节点分层：层内 FP32 梯度 {gb(DENSE_LAYER_GRAD):.2f} GB，节点内约 {CP_INTRA*1e3:.1f} ms，跨 4 个超节点只交换 1/1024 分片，合计约 {CP_AR_LAYER*1e3:.1f} ms，可放进反向窗口。\n"
-         f"路由专家在一个 DP 副本里有 4 份，分属 4 个超节点。这份 FP32 归约每层约 {EXP_AR_LAYER*1e3:.1f} ms，走节点间 160 GB/s，计入上表反向链路。\n"
-         f"集群一步露出的 FSDP 通信是步首 {EXPOSE_START*1e3:.1f} ms 加步尾 {EXPOSE_END*1e3:.1f} ms，合计 {EXPOSED*1e3:.1f} ms。步首是嵌入汇聚，嵌入前向只有 {T_EMBED_FWD*1e3:.1f} ms。步尾是末层和嵌入的 FP32 同步，嵌入反向只有 {T_EMBED_BWD*1e3:.1f} ms。反向开始前保留末层和输出头的完整 FP16 权重，约 {gb(GATHER+AG_EMB):.2f} GB，放在 24 GB 预留里，避免输出头反向再等待汇聚。优化器时间本次未计入。\n"
-         f"前端卡另外还有跨超节点 CP 压缩 KV 汇聚：{gb(CP_BYTES):.2f} GB 约 {CP_BYTES/BW_OUT*1e3:.1f} ms，前端 CSA 前向只有 {EARLY['t_csa']*1e3:.1f} ms。末段卡 CSA 前向 {LAST['t_csa']*1e3:.1f} ms，可以盖住。EP 在节点内约 {EP_BYTES/BW_IN*1e3:.1f} ms，可由 MoE 盖住。",
+    table(s, 0.22, 2.24, 12.88, 2.55, rows, [2.35, 3.55, 4.55, 2.43], 10)
+    text(s, 0.28, 4.90, 12.75, 1.95,
+         f"MoE 反向同步 = FP32 ReduceScatter {RS_MOE/BW_OUT*1e3:.1f} ms + 4 个超节点专家归约 {EXP_AR_LAYER*1e3:.1f} ms = {MOE_SYNC*1e3:.1f} ms，再加上一层 MoE 预取 {AG_MOE/BW_OUT*1e3:.1f} ms，合计 {HCA_BWD_NEED*1e3:.1f} ms。"
+         f"末段卡 HCA attention 反向只有 {2*LAST_ATTN_HCA*1e3:.1f} ms，31 层共露出 {EXPOSE_HCA*1e3:.1f} ms。CSA attention 反向 {2*LAST_ATTN_CSA*1e3:.1f} ms，可以盖住。\n"
+         f"步首露出 {EXPOSE_START*1e3:.1f} ms：嵌入汇聚 {AG_EMB/BW_OUT*1e3:.1f} ms，加上第 1 层 attention 汇聚里嵌入前向盖不住的部分。步尾露出 {EXPOSE_END*1e3:.1f} ms：第 1 层 attention 的 FP32 同步和嵌入同步。按第 1 层为 CSA 计算。\n"
+         f"集群一步露出的 FSDP 通信合计 {EXPOSED*1e3:.1f} ms。反向开始前保留末层 attention、末层 MoE 和输出头的完整 FP16 权重，约 {gb(GATHER+AG_EMB):.2f} GB，放在 24 GB 预留里。优化器时间本次未计入。\n"
+         f"前端卡 CSA attention 前向 {EARLY_ATTN_CSA*1e3:.1f} ms，盖不住 MoE 汇聚 {AG_MOE/BW_OUT*1e3:.1f} ms；其 MoE 前向 {EARLY_MOE*1e3:.1f} ms，可以盖住下一层 attention 汇聚。前端卡跨超节点 CP 压缩 KV 汇集约 {CP_BYTES/BW_OUT*1e3:.1f} ms，CSA 前向只有 {EARLY['t_csa']*1e3:.1f} ms，仍然露在该卡上。",
          11)
 
     s = prs.slides.add_slide(blank)
@@ -689,13 +726,13 @@ def build():
         ["MFU", "有用 FLOPs /（3.6 PFLOPS × 末段热卡一步）", "有用 FLOPs 为因果平均、专家均衡"],
         ["HBM 额度", f"{gb(ROOM):.1f} GB = 384 − 状态 {gb(STATE):.2f} − 预留 24", "状态按每参数 18 字节；DP 变小则卸载增加"],
         ["H2D 落点", f"双缓冲 {gb(RELOAD_BUF):.1f} GB，驻留上限 {gb(RESIDENT):.1f} GB", "不留缓冲则取回数据没有 HBM 落点"],
-        ["FSDP 临时权重", f"当前层加预取约 {gb(2*GATHER):.1f} GB，放在 24 GB 预留", "完整权重用完后释放，只留分片"],
+        ["FSDP 临时权重", f"当前单元加预取约 {gb(AG_ATTN_CSA+AG_MOE):.1f} GB，放在 24 GB 预留", "完整权重用完后释放，只留分片"],
         ["全保留", "分数、中间量、投影都保留", f"卸载 {gb(OFF_ALL):.0f} GB，MFU {MFU_ALL*100:.1f}%"],
         ["H2D 上限", "可摸高到节点内 D2D 3600 GB/s", "若只能到 160 GB/s，HCA 分数仍需重算"],
         ["峰值窗口", "单层字节 / 该算子反向时间", "反向按前向 2 倍"],
         ["FSDP 精度", "AllGather 用 FP16 参数，ReduceScatter 用 FP32 梯度", "若梯度也按 FP16 同步，RS 字节减半"],
-        ["FSDP 次数", "每层前向一次 AG，反向一次 AG 和一次 RS", "前向释放完整权重后，反向必须再汇聚"],
-        ["FSDP 掩盖", f"末段反向窗口对比 AG+RS+专家归约；步首尾露出 {EXPOSED*1e3:.0f} ms", "嵌入计算只有几毫秒，步首尾同步会露出来"],
+        ["FSDP 次数", "每层前向两次 AG，反向两次 AG，反向再按单元 RS", "前向释放完整权重后，反向必须再汇聚"],
+        ["FSDP 掩盖", f"按 attention 与 MoE 窗口分别比较；末段卡露出 {EXPOSED*1e3:.0f} ms", "HCA attention 反向短于 MoE 同步加预取"],
         ["未计入", "Muon、mHC 墙钟、主机下发、尾延迟", "实际 MFU 会低于规划值"],
         ["DRAM 容量", "题目未给上限", f"全保留要求单卡 DRAM 至少 {gb(OFF_ALL):.0f} GB"],
     ]
@@ -713,7 +750,7 @@ def build():
         [
             f"前向 {FWD_TIME:.2f} s",
             f"反向 {BWD_TIME:.2f} s",
-            f"步首尾 FSDP {EXPOSED*1e3:.0f} ms",
+            f"露出的 FSDP {EXPOSED*1e3:.0f} ms",
         ],
         [FWD_TIME, BWD_TIME, EXPOSED],
     )
@@ -740,7 +777,7 @@ def build():
         ],
     )
     text(s, 0.38, 5.70, 12.55, 1.15,
-         f"一步时间按全保留、不重计算统计：前向 {FWD_TIME/STEP_ALL*100:.1f}%，反向 {BWD_TIME/STEP_ALL*100:.1f}%，步首尾露出的 FSDP 通信 {EXPOSED/STEP_ALL*100:.1f}%。\n"
+         f"一步时间按全保留、不重计算统计：前向 {FWD_TIME/STEP_ALL*100:.1f}%，反向 {BWD_TIME/STEP_ALL*100:.1f}%，露出的 FSDP 通信 {EXPOSED/STEP_ALL*100:.1f}%。\n"
          f"HBM 激活额度 {gb(ROOM):.1f} GB 中，{gb(RELOAD_BUF):.1f} GB 留给 H2D 双缓冲，驻留激活上限 {gb(RESIDENT):.1f} GB。留在卡上的路由专家输入约 {gb(hbm_route):.1f} GB，压缩 KV 与 Indexer key 留在 HBM。",
          12)
 
@@ -748,6 +785,9 @@ def build():
     print(f"saved {OUT}")
     print(f"ROOM {gb(ROOM):.1f} RESIDENT {gb(RESIDENT):.1f} BUF {gb(RELOAD_BUF):.1f} TOTAL {gb(TOTAL_ACT):.1f} OFF {gb(OFF_ALL):.1f} AVG {AVG_ALL/1e9:.1f} MFU {MFU_ALL*100:.2f}")
     print(f"STATE {gb(STATE):.2f} AG {gb(GATHER):.2f} RS {gb(RS):.1f} EXPOSE {EXPOSED*1e3:.1f} STEP {STEP_ALL:.3f} SEL {MFU_SEL*100:.2f} FULL {MFU_FULL*100:.2f}")
+    print(f"HCA_EXPOSE {HCA_BWD_EXPOSE*1e3:.2f} x{N_HCA} CSA_EXPOSE {CSA_BWD_EXPOSE*1e3:.2f} MOE_EXPOSE {MOE_BWD_EXPOSE*1e3:.2f} START {EXPOSE_START*1e3:.1f} END {EXPOSE_END*1e3:.1f}")
+    print(f"FWD hide attn {AG_MOE/BW_OUT:.4f} < HCA {LAST_ATTN_HCA:.4f} moe {AG_ATTN_CSA/BW_OUT:.4f} < {LAST_MOE:.4f}")
+    print(f"BWD moe need {MOE_BWD_NEED_HCA*1e3:.1f} window {2*LAST_MOE*1e3:.1f} hca need {HCA_BWD_NEED*1e3:.1f} window {2*LAST_ATTN_HCA*1e3:.1f}")
 
 
 if __name__ == "__main__":

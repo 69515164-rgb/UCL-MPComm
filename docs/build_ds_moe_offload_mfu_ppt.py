@@ -88,7 +88,11 @@ P_EMBED = 2 * VOCAB * H
 P_EXP = L * EXP * 3 * H * INTER
 P_LOCAL = P_ATTN + P_ROUTER + P_SHARED + P_EMBED + P_EXP
 P_TOTAL = P_ATTN + P_ROUTER + P_SHARED + P_EMBED + L * E * 3 * H * INTER
-STATE = 3 * (P_LOCAL / DP) * 2
+P_EMB = VOCAB * H
+P_DENSE = P_ATTN + P_ROUTER + P_SHARED + P_EMBED
+# Mixed-precision Adam shard: FP16 weight, FP32 grad, FP32 master, FP32 momentum, FP32 variance.
+STATE_BYTES = 18
+STATE = (P_LOCAL / DP) * STATE_BYTES
 RESERVE = 24e9
 ROOM = HBM - STATE - RESERVE
 
@@ -170,12 +174,33 @@ T_RMS = L * ((2 * T * H * B) / avail(BW_OUT))
 TIME_SEL = T_RMS + T_QUP + T_IDX + T_O + T_MOE
 TIME_FULL = FWD_TIME
 
-GATHER_ATTN = (P_ATTN / L) * 2
-GATHER_EXP = EXP * 3 * H * INTER * 2
-GATHER_SHARE = (3 * H * INTER + H * E) * 2
+AG_BYTES = 2
+RS_BYTES = 4
+GATHER_ATTN = (P_ATTN / L) * AG_BYTES
+GATHER_EXP = EXP * 3 * H * INTER * AG_BYTES
+GATHER_SHARE = (3 * H * INTER + H * E) * AG_BYTES
 GATHER = GATHER_ATTN + GATHER_EXP + GATHER_SHARE
-RS = P_LOCAL * 2
-EXPOSED = (P_LOCAL / L) * 2 / BW_OUT
+GATHER_CSA = (P_CSA + EXP * 3 * H * INTER + 3 * H * INTER + H * E) * AG_BYTES
+GATHER_HCA = (P_HCA + EXP * 3 * H * INTER + 3 * H * INTER + H * E) * AG_BYTES
+AG_EMB = P_EMB * AG_BYTES
+RS_LAYER = GATHER / AG_BYTES * RS_BYTES
+RS_EMB = P_EMB * RS_BYTES
+RS = P_LOCAL * RS_BYTES
+AG_FWD = AG_EMB + L * GATHER + AG_EMB
+AG_BWD = AG_EMB + L * GATHER + AG_EMB
+T_EMBED_FWD = bound(gemm(T, H, VOCAB), ETA_GEMM, gemm_bytes(T, H, VOCAB), BW_OUT)
+T_EMBED_BWD = 2 * T_EMBED_FWD
+# Step-boundary tails on the critical rank: first embed AG, layer-1 AG that
+# embedding forward cannot cover, last-layer RS left after embed backward, and embed RS.
+EXPOSE_START = AG_EMB / BW_OUT + max(0.0, GATHER / BW_OUT - T_EMBED_FWD)
+EXPOSE_END = max(0.0, RS_LAYER / BW_OUT - T_EMBED_BWD) + RS_EMB / BW_OUT
+EXPOSED = EXPOSE_START + EXPOSE_END
+EXP_REP = 4
+EXP_AR_LAYER = 2 * (EXP_REP - 1) / EXP_REP * (EXP * 3 * H * INTER) * RS_BYTES / BW_OUT
+DENSE_LAYER_GRAD = (P_ATTN + P_ROUTER + P_SHARED) / L * RS_BYTES
+CP_INTRA = DENSE_LAYER_GRAD / BW_IN
+CP_INTER = 2 * (3 / 4) * (DENSE_LAYER_GRAD / 1024) / BW_OUT
+CP_AR_LAYER = 2 * CP_INTRA + CP_INTER
 CP_BYTES = ((S // 4) * HD + (S // 4) * IDX_D) * B
 EP_BYTES = max(T * TOPK, RT) * H * 3
 
@@ -433,7 +458,7 @@ def build():
         ["DP", "256", "FSDP 分片组；跨超节点"],
         ["EP", "1024", f"每卡 {EXP} 个路由专家；一组正好 1 个超节点"],
         ["TP / PP", "1 / 1", "题目未给，按不切张量、不切流水"],
-        ["FSDP", "开启，沿 DP=256", "注意力、路由、共享专家和本卡 4 个专家都再分片"],
+        ["FSDP", "开启，沿 DP=256", "切开参数、FP32 梯度和优化器状态；激活留在本卡"],
         ["microbatch", "每个 DP 副本 1 条 8M 序列", "每卡 2048 token"],
         ["专家不均衡", "0.3，热卡/平均 = 1.3", f"均衡 {RT_BAL:,} token，热卡 {RT:,} token"],
         ["超节点映射", "超节点 1024 卡", "CP 组跨 4 个超节点；EP 组留在超节点内"],
@@ -441,7 +466,7 @@ def build():
     ]
     table(s, 0.28, 0.68, 12.75, 5.35, rows, [2.2, 4.3, 6.25], 11)
     text(s, 0.38, 6.18, 12.55, 0.70,
-         "一步时间由序列末段且专家负载最热的卡决定。前端 CP 卡因果窗口短，先算完后等待。MFU 分子用各卡平均有用 FLOPs。",
+         "一步时间由序列末段且专家负载最热的卡决定。前端 CP 卡因果窗口短，先算完后等待。同一 DP 副本内的 CP 卡保存同一份 FSDP 参数分片，反向还要把各 CP 段的梯度加总。",
          12)
 
     s = prs.slides.add_slide(blank)
@@ -452,17 +477,17 @@ def build():
         ["超节点", "1024 卡", "EP=1024 与超节点重合"],
         ["FP16 cube", "3.6 PFLOPS", "MFU 分母用这个峰值"],
         ["vector", "180 TFLOPS", "RMSNorm、SwiGLU 等向量算子"],
-        ["HBM 容量", "384 GB", f"训练状态 {gb(STATE):.2f} GB，预留 24 GB，激活额度 {gb(ROOM):.1f} GB"],
+        ["HBM 容量", "384 GB", f"分片训练状态 {gb(STATE):.2f} GB，预留 24 GB，激活额度 {gb(ROOM):.1f} GB"],
         ["HBM 访存", "38.4 TB/s", "计算与通信并发时，计算可用带宽扣除通信带宽"],
         ["节点内带宽", "4 TB/s，效率 90%", f"有效 {BW_IN/1e9:.0f} GB/s；争抢时均分"],
         ["节点间带宽", "200 GB/s，效率 80%", f"有效 {BW_OUT/1e9:.0f} GB/s"],
         ["算力效率", "GEMM 80%，CSA 54.91%，HCA 71.39%", "效率只进入时间，不进入 MFU 分子"],
         ["H2D 上限", "本次按可摸高到节点内 D2D", f"有效上限 {BW_IN/1e9:.0f} GB/s"],
-        ["序列 / 精度", "8M，激活按 FP16 2 字节", "参数、梯度、动量按 FP16 估算训练状态"],
+        ["序列 / 精度", "8M，激活和参数汇聚按 FP16", "梯度同步按 FP32；分片状态 18 字节/参数"],
     ]
     table(s, 0.28, 0.68, 12.75, 5.55, rows, [2.3, 5.0, 5.45], 10)
     text(s, 0.38, 6.35, 12.55, 0.55,
-         "节点内带宽用于超节点内 EP。CP=4096 跨超节点，压缩 KV 汇聚走节点间 160 GB/s。FSDP 汇聚和梯度同步也走节点间带宽。",
+         "节点内带宽用于超节点内 EP，以及稠密梯度在超节点内的归约。CP=4096 跨 4 个超节点，压缩 KV 汇聚走节点间 160 GB/s。FSDP 的 FP16 参数汇聚和 FP32 梯度 reduce-scatter 也走节点间带宽。",
          11)
 
     s = prs.slides.add_slide(blank)
@@ -588,48 +613,89 @@ def build():
          12)
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 9, "FSDP 时序：末段卡能掩盖汇聚，前端卡和跨超节点 CP 不能", foot)
-    rows = [
-        ["项目", "取值", "能否掩盖"],
-        ["每层 all-gather", f"{gb(GATHER):.2f} GB，{GATHER/BW_OUT*1e3:.1f} ms", "对比一层计算时间"],
-        ["末段一层计算", f"{FWD_TIME/L*1e3:.1f} ms", "能，预取下一层参数"],
-        ["前端一层计算", f"{EARLY['fwd']/L*1e3:.1f} ms", "不能，短于 21.5 ms"],
-        ["reduce-scatter", f"{gb(RS):.0f} GB，{RS/BW_OUT:.2f} s", f"反向 {BWD_TIME:.2f} s，按桶重叠"],
-        ["前反向汇聚合计", f"{2*L*GATHER/BW_OUT:.2f} s", "末段卡上与计算重叠"],
-    ]
-    table(s, 0.28, 0.66, 12.75, 2.15, rows, [2.6, 4.3, 5.85], 10)
-    text(s, 0.38, 2.92, 2.2, 0.26, "末段卡", 11, True, NAVY)
-    rect(s, 2.50, 2.94, 6.40, 0.30, TEAL)
-    text(s, 2.55, 2.96, 6.30, 0.26, f"一层计算 {FWD_TIME/L*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
-    rect(s, 2.50, 3.30, 2.70, 0.30, GOLD)
-    text(s, 2.55, 3.32, 2.60, 0.26, f"预取汇聚 {GATHER/BW_OUT*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
-    text(s, 9.10, 2.94, 3.70, 0.66, "汇聚短于计算\n末段卡可以掩盖", 11, False, INK)
-    text(s, 0.38, 3.72, 2.2, 0.26, "前端卡", 11, True, NAVY)
-    rect(s, 2.50, 3.74, 2.30, 0.30, TEAL)
-    text(s, 2.55, 3.76, 2.20, 0.26, f"一层 {EARLY['fwd']/L*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
-    rect(s, 2.50, 4.10, 2.70, 0.30, GOLD)
-    text(s, 2.55, 4.12, 2.60, 0.26, f"汇聚 {GATHER/BW_OUT*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
-    rect(s, 5.30, 4.10, 0.70, 0.30, RED)
-    text(s, 5.32, 4.12, 0.66, 0.26, "等待", 10, True, WHITE, PP_ALIGN.CENTER)
-    text(s, 9.10, 3.74, 3.70, 0.66, "汇聚长于计算\n前端卡掩盖不住", 11, False, INK)
-    text(s, 0.38, 4.58, 12.55, 2.25,
-         "掩盖条件：通信时间 ≤ 可重叠的计算时间。FSDP 在本层计算期间预取下一层参数。\n"
-         f"无法掩盖的通信有两处。第一，前端卡 FSDP 汇聚：一层只有 {EARLY['fwd']/L*1e3:.1f} ms，汇聚要 {GATHER/BW_OUT*1e3:.1f} ms，因为 CP=4096 后每卡只有 {T} token，前端层计算变短。\n"
-         f"第二，前端卡 CP 压缩 KV 汇聚：{gb(CP_BYTES):.2f} GB 跨超节点约 {CP_BYTES/BW_OUT*1e3:.1f} ms，前端 CSA 前向只有 {EARLY['t_csa']*1e3:.1f} ms。原因是 CP=4096 超出 1024 卡超节点，汇聚改走 160 GB/s。\n"
-         f"末段卡可以掩盖这两项：一层 {FWD_TIME/L*1e3:.1f} ms，CSA 前向 {LAST['t_csa']*1e3:.1f} ms。EP 在节点内约 {EP_BYTES/BW_IN*1e3:.1f} ms，可被 MoE 盖住。集群一步仍由末段热卡决定。",
+    chrome(s, 9, "FSDP 分片：参数、FP32 梯度和优化器状态沿 DP=256 切开", foot)
+    text(s, 0.32, 0.62, 12.7, 0.42,
+         "EP=1024 先把 4096 个路由专家放到每卡 4 个。FSDP 再沿 DP=256 切开本卡参数、梯度和优化器状态。同一 DP 副本里的 CP 卡保存同一份参数分片。激活按本卡 token 和专家负载存放。",
          12)
+    rows = [
+        ["分片对象", "FSDP 前每卡", "DP=256 分片后", "常驻格式"],
+        ["注意力、路由、共享专家", f"{P_DENSE/1e9 - P_EMBED/1e9:.2f} B", f"{(P_ATTN+P_ROUTER+P_SHARED)/DP/1e9:.3f} B", "FP16 参数分片"],
+        ["嵌入和输出头", f"{P_EMBED/1e9:.2f} B", f"{P_EMBED/DP/1e9:.3f} B", "FP16 参数分片"],
+        ["本卡 4 个路由专家", f"{P_EXP/1e9:.2f} B", f"{P_EXP/DP/1e9:.3f} B", "FP16 参数分片"],
+        ["参数合计", f"{P_LOCAL/1e9:.2f} B", f"{P_LOCAL/DP/1e9:.3f} B", f"训练状态 {gb(STATE):.2f} GB"],
+        ["梯度分片", "反向得到完整梯度", f"{P_LOCAL/DP/1e9:.3f} B", "FP32，4 字节"],
+        ["优化器", "主权重、动量、方差", "各留 1/256", "FP32，合计 12 字节"],
+    ]
+    table(s, 0.28, 1.10, 12.75, 2.55, rows, [3.3, 2.7, 3.15, 3.6], 10)
+    rows = [
+        ["阶段", "集合通信", "数据格式", "单卡通信量", "160 GB/s 时间"],
+        ["前向，每层一次", "AllGather 参数", "FP16，2 字节", f"{gb(GATHER):.2f} GB", f"{GATHER/BW_OUT*1e3:.1f} ms"],
+        ["前向，61 层合计", "AllGather 参数", "FP16", f"{gb(L*GATHER):.1f} GB", f"{L*GATHER/BW_OUT:.2f} s"],
+        ["反向，每层再一次", "AllGather 参数", "FP16，2 字节", f"{gb(GATHER):.2f} GB", f"{GATHER/BW_OUT*1e3:.1f} ms"],
+        ["反向，61 层合计", "AllGather 参数", "FP16", f"{gb(L*GATHER):.1f} GB", f"{L*GATHER/BW_OUT:.2f} s"],
+        ["反向，梯度同步", "ReduceScatter", "FP32，4 字节", f"{gb(RS):.1f} GB", f"{RS/BW_OUT:.2f} s"],
+        ["嵌入 / 输出头，各一次", "AG FP16，RS FP32", "2 字节 / 4 字节", f"AG {gb(AG_EMB):.2f} GB，RS {gb(RS_EMB):.2f} GB", f"AG {AG_EMB/BW_OUT*1e3:.1f} ms"],
+    ]
+    table(s, 0.28, 3.78, 12.75, 2.35, rows, [2.7, 2.3, 2.3, 3.15, 2.3], 10)
+    text(s, 0.32, 6.22, 12.7, 0.72,
+         f"每层汇聚 = 平均注意力 {gb(GATHER_ATTN):.2f} + 本卡专家 {gb(GATHER_EXP):.2f} + 共享专家和路由 {gb(GATHER_SHARE):.2f} = {gb(GATHER):.2f} GB。"
+         f"CSA 层 {gb(GATHER_CSA):.2f} GB，HCA 层 {gb(GATHER_HCA):.2f} GB。\n"
+         f"前向 AllGather 覆盖全部参数，共 {gb(AG_FWD):.1f} GB；反向再汇聚一次，又是 {gb(AG_BWD):.1f} GB，两次都是 FP16。"
+         f"ReduceScatter 只在反向做一次，字节 = 参数量 × 4 = {gb(RS):.1f} GB。"
+         f"分片状态 = FP16 参数 2 + FP32 梯度 4 + FP32 主权重、动量、方差 12 = 18 字节/参数。",
+         11)
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 10, "口径与假设", foot)
+    chrome(s, 10, "FSDP 时序：前向、反向各一次 FP16 汇聚，反向再做 FP32 同步", foot)
+    text(s, 0.32, 0.60, 12.7, 0.36,
+         "掩盖条件：通信时间不超过可重叠的计算时间。同一条节点间链路按 160 GB/s 串行估算。前向只做参数汇聚；反向先汇聚参数，算出 FP32 梯度后再 ReduceScatter。",
+         12)
+    text(s, 0.32, 1.00, 1.7, 0.24, "前向末段卡", 11, True, NAVY)
+    rect(s, 2.10, 1.02, 6.20, 0.26, TEAL)
+    text(s, 2.15, 1.03, 6.10, 0.24, f"第 i 层前向 {FWD_TIME/L*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 2.10, 1.32, 2.55, 0.26, GOLD)
+    text(s, 2.15, 1.33, 2.45, 0.24, f"预取第 i+1 层 AG {GATHER/BW_OUT*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    text(s, 8.50, 1.02, 4.4, 0.54, "算完释放第 i 层完整权重\n下一层开始前权重必须到齐", 11, False, INK)
+    text(s, 0.32, 1.68, 1.7, 0.24, "反向末段卡", 11, True, NAVY)
+    rect(s, 2.10, 1.70, 6.20, 0.26, TEAL)
+    text(s, 2.15, 1.71, 6.10, 0.24, f"第 i 层反向 {BWD_TIME/L*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 2.10, 2.00, 1.70, 0.26, GOLD)
+    text(s, 2.12, 2.01, 1.66, 0.24, f"AG i-1 {GATHER/BW_OUT*1e3:.1f}", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 3.90, 2.00, 2.15, 0.26, "8C4A12")
+    text(s, 3.92, 2.01, 2.11, 0.24, f"RS i+1 {RS_LAYER/BW_OUT*1e3:.1f} ms", 10, True, WHITE, PP_ALIGN.CENTER)
+    rect(s, 6.15, 2.00, 1.55, 0.26, RED)
+    text(s, 6.17, 2.01, 1.51, 0.24, f"专家归约 {EXP_AR_LAYER*1e3:.1f}", 10, True, WHITE, PP_ALIGN.CENTER)
+    text(s, 8.50, 1.70, 4.4, 0.54, f"反向链路合计 {GATHER/BW_OUT*1e3 + RS_LAYER/BW_OUT*1e3 + EXP_AR_LAYER*1e3:.1f} ms\n短于一层反向 {BWD_TIME/L*1e3:.1f} ms", 11, False, INK)
+    rows = [
+        ["位置", "计算窗口", "要重叠的通信", "末段卡"],
+        ["前向一层", f"{FWD_TIME/L*1e3:.1f} ms", f"下一层 FP16 AG {GATHER/BW_OUT*1e3:.1f} ms", "可以掩盖"],
+        ["反向一层", f"{BWD_TIME/L*1e3:.1f} ms", f"AG {GATHER/BW_OUT*1e3:.1f} + RS {RS_LAYER/BW_OUT*1e3:.1f} + 专家归约 {EXP_AR_LAYER*1e3:.1f} ms", "可以掩盖"],
+        ["步首嵌入", f"前向 {T_EMBED_FWD*1e3:.1f} ms", f"嵌入 AG {AG_EMB/BW_OUT*1e3:.1f} ms，第 1 层 AG {GATHER/BW_OUT*1e3:.1f} ms", f"露出 {EXPOSE_START*1e3:.1f} ms"],
+        ["步尾嵌入", f"反向 {T_EMBED_BWD*1e3:.1f} ms", f"末层 RS {RS_LAYER/BW_OUT*1e3:.1f} ms，嵌入 RS {RS_EMB/BW_OUT*1e3:.1f} ms", f"露出 {EXPOSE_END*1e3:.1f} ms"],
+        ["前端卡前向", f"{EARLY['fwd']/L*1e3:.1f} ms", f"FP16 AG {GATHER/BW_OUT*1e3:.1f} ms", "该卡等待，不决定集群一步"],
+    ]
+    table(s, 0.28, 2.42, 12.75, 2.35, rows, [2.1, 2.5, 5.55, 2.6], 10)
+    text(s, 0.32, 4.90, 12.7, 1.95,
+         f"稠密参数的 CP 梯度归约按超节点分层：层内 FP32 梯度 {gb(DENSE_LAYER_GRAD):.2f} GB，节点内约 {CP_INTRA*1e3:.1f} ms，跨 4 个超节点只交换 1/1024 分片，合计约 {CP_AR_LAYER*1e3:.1f} ms，可放进反向窗口。\n"
+         f"路由专家在一个 DP 副本里有 4 份，分属 4 个超节点。这份 FP32 归约每层约 {EXP_AR_LAYER*1e3:.1f} ms，走节点间 160 GB/s，计入上表反向链路。\n"
+         f"集群一步露出的 FSDP 通信是步首 {EXPOSE_START*1e3:.1f} ms 加步尾 {EXPOSE_END*1e3:.1f} ms，合计 {EXPOSED*1e3:.1f} ms。步首是嵌入汇聚，嵌入前向只有 {T_EMBED_FWD*1e3:.1f} ms。步尾是末层和嵌入的 FP32 同步，嵌入反向只有 {T_EMBED_BWD*1e3:.1f} ms。反向开始前保留末层和输出头的完整 FP16 权重，约 {gb(GATHER+AG_EMB):.2f} GB，放在 24 GB 预留里，避免输出头反向再等待汇聚。优化器时间本次未计入。\n"
+         f"前端卡另外还有跨超节点 CP 压缩 KV 汇聚：{gb(CP_BYTES):.2f} GB 约 {CP_BYTES/BW_OUT*1e3:.1f} ms，前端 CSA 前向只有 {EARLY['t_csa']*1e3:.1f} ms。末段卡 CSA 前向 {LAST['t_csa']*1e3:.1f} ms，可以盖住。EP 在节点内约 {EP_BYTES/BW_IN*1e3:.1f} ms，可由 MoE 盖住。",
+         11)
+
+    s = prs.slides.add_slide(blank)
+    chrome(s, 11, "口径与假设", foot)
     rows = [
         ["假设", "本次取值", "若改变会怎样"],
         ["MFU", "有用 FLOPs /（3.6 PFLOPS × 末段热卡一步）", "有用 FLOPs 为因果平均、专家均衡"],
-        ["HBM 额度", f"{gb(ROOM):.1f} GB = 384 − 状态 {gb(STATE):.2f} − 预留 24", "DP 变小则状态变大，卸载增加"],
+        ["HBM 额度", f"{gb(ROOM):.1f} GB = 384 − 状态 {gb(STATE):.2f} − 预留 24", "状态按每参数 18 字节；DP 变小则卸载增加"],
         ["H2D 落点", f"双缓冲 {gb(RELOAD_BUF):.1f} GB，驻留上限 {gb(RESIDENT):.1f} GB", "不留缓冲则取回数据没有 HBM 落点"],
+        ["FSDP 临时权重", f"当前层加预取约 {gb(2*GATHER):.1f} GB，放在 24 GB 预留", "完整权重用完后释放，只留分片"],
         ["全保留", "分数、中间量、投影都保留", f"卸载 {gb(OFF_ALL):.0f} GB，MFU {MFU_ALL*100:.1f}%"],
         ["H2D 上限", "可摸高到节点内 D2D 3600 GB/s", "若只能到 160 GB/s，HCA 分数仍需重算"],
         ["峰值窗口", "单层字节 / 该算子反向时间", "反向按前向 2 倍"],
-        ["FSDP 掩盖", "用一层计算时间对比 21.5 ms 汇聚", "前端卡一层 18.6 ms，掩盖不住"],
+        ["FSDP 精度", "AllGather 用 FP16 参数，ReduceScatter 用 FP32 梯度", "若梯度也按 FP16 同步，RS 字节减半"],
+        ["FSDP 次数", "每层前向一次 AG，反向一次 AG 和一次 RS", "前向释放完整权重后，反向必须再汇聚"],
+        ["FSDP 掩盖", f"末段反向窗口对比 AG+RS+专家归约；步首尾露出 {EXPOSED*1e3:.0f} ms", "嵌入计算只有几毫秒，步首尾同步会露出来"],
         ["未计入", "Muon、mHC 墙钟、主机下发、尾延迟", "实际 MFU 会低于规划值"],
         ["DRAM 容量", "题目未给上限", f"全保留要求单卡 DRAM 至少 {gb(OFF_ALL):.0f} GB"],
     ]
@@ -639,7 +705,7 @@ def build():
          12)
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 11, "一步时间和 HBM 空间的构成", foot)
+    chrome(s, 12, "一步时间和 HBM 空间的构成", foot)
     text(s, 0.45, 0.68, 6.0, 0.30, f"一步时间 {STEP_ALL:.2f} s", 14, True, NAVY)
     text(s, 6.90, 0.68, 6.0, 0.30, "单卡 HBM 384 GB", 14, True, NAVY)
     pie(
@@ -647,7 +713,7 @@ def build():
         [
             f"前向 {FWD_TIME:.2f} s",
             f"反向 {BWD_TIME:.2f} s",
-            f"暴露通信 {EXPOSED*1e3:.0f} ms",
+            f"步首尾 FSDP {EXPOSED*1e3:.0f} ms",
         ],
         [FWD_TIME, BWD_TIME, EXPOSED],
     )
@@ -674,13 +740,14 @@ def build():
         ],
     )
     text(s, 0.38, 5.70, 12.55, 1.15,
-         f"一步时间按全保留、不重计算统计：前向 {FWD_TIME/STEP_ALL*100:.1f}%，反向 {BWD_TIME/STEP_ALL*100:.1f}%，暴露的梯度同步尾部 {EXPOSED/STEP_ALL*100:.1f}%。\n"
+         f"一步时间按全保留、不重计算统计：前向 {FWD_TIME/STEP_ALL*100:.1f}%，反向 {BWD_TIME/STEP_ALL*100:.1f}%，步首尾露出的 FSDP 通信 {EXPOSED/STEP_ALL*100:.1f}%。\n"
          f"HBM 激活额度 {gb(ROOM):.1f} GB 中，{gb(RELOAD_BUF):.1f} GB 留给 H2D 双缓冲，驻留激活上限 {gb(RESIDENT):.1f} GB。留在卡上的路由专家输入约 {gb(hbm_route):.1f} GB，压缩 KV 与 Indexer key 留在 HBM。",
          12)
 
     prs.save(OUT)
     print(f"saved {OUT}")
     print(f"ROOM {gb(ROOM):.1f} RESIDENT {gb(RESIDENT):.1f} BUF {gb(RELOAD_BUF):.1f} TOTAL {gb(TOTAL_ACT):.1f} OFF {gb(OFF_ALL):.1f} AVG {AVG_ALL/1e9:.1f} MFU {MFU_ALL*100:.2f}")
+    print(f"STATE {gb(STATE):.2f} AG {gb(GATHER):.2f} RS {gb(RS):.1f} EXPOSE {EXPOSED*1e3:.1f} STEP {STEP_ALL:.3f} SEL {MFU_SEL*100:.2f} FULL {MFU_FULL*100:.2f}")
 
 
 if __name__ == "__main__":

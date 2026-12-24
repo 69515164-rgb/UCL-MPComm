@@ -40,8 +40,10 @@ PEAK = 3.6e15
 VEC = 180e12
 HBM = 384e9
 HBM_BW = 38.4e12
-BW_IN = 4e12 * 0.90
-BW_OUT = 200e9 * 0.80
+BW_D2D_RAW = 4e12
+BW_PARAM_RAW = 200e9
+BW_IN = BW_D2D_RAW * 0.70
+BW_OUT = BW_PARAM_RAW * 0.70
 ETA_GEMM, ETA_CSA, ETA_HCA = 0.80, 0.5491, 0.7139
 B = 2
 T = S // CP
@@ -306,8 +308,11 @@ STEP_ALL, MFU_ALL = step_mfu(0)
 STEP_SEL, MFU_SEL = step_mfu(TIME_SEL)
 STEP_FULL, MFU_FULL = step_mfu(TIME_FULL)
 
-BW_H2D = 200e9 * 0.80
-BW_D2D80 = 4e12 * 0.80
+BW_H2D = 160e9
+BW_D2D80 = BW_D2D_RAW * 0.80
+BW_POOL = BW_D2D_RAW / 8 * 0.70
+BW_CACHE_SHARE = BW_D2D80 / 2
+BW_POOL_SHARE = BW_POOL / 2
 PEAK_IDX = (T * vis_idx(CP - 1) * B) / (2 * LAST["t_csa"])
 PEAK_CSA_SCORE = (T * (TOPK_IDX + WIN) * HEADS * B) / (2 * LAST["t_csa"])
 MOE_MID_LAYER = RT * 2 * INTER * B + RT * INTER * B + RT * H * B + T * 2 * INTER * B + T * INTER * B
@@ -337,19 +342,46 @@ TIME_H2D = T_HCA + T_MOE
 KEEP_H2D = TOTAL_ACT - ACT["HCA 分数"] - ACT["MoE 中间量"]
 
 
-def fsdp_exposed(bw_ag):
-    need = MOE_SYNC + AG_MOE / bw_ag
+AR_INTRA_BYTES = 2 * (EXP_PER_SN - 1) / EXP_PER_SN * EXP_GRAD
+AR_INTER_BYTES = 2 * ((SN_PER_CP - 1) / SN_PER_CP) * EXP_GRAD
+
+
+def share_time(flows, bw):
+    flows = [b for b in flows if b > 0]
+    if not flows:
+        return 0.0
+    return max(flows) / (bw / len(flows))
+
+
+def fsdp_exposed(bw_ag, bw_param=None, bw_d2d=None, ag_on_d2d=False):
+    bw_param = BW_OUT if bw_param is None else bw_param
+    bw_d2d = BW_IN if bw_d2d is None else bw_d2d
+    param = [RS_MOE, AR_INTER_BYTES]
+    d2d = [AR_INTRA_BYTES]
+    if ag_on_d2d:
+        d2d.append(AG_MOE)
+    else:
+        param.append(AG_MOE)
+    need = max(share_time(param, bw_param), share_time(d2d, bw_d2d))
     hca_ex = max(0.0, need - 2 * LAST_ATTN_HCA)
     csa_ex = max(0.0, need - 2 * LAST_ATTN_CSA)
-    moe_need = max(RS_ATTN_CSA, RS_ATTN_HCA) / BW_OUT + max(AG_ATTN_CSA, AG_ATTN_HCA) / bw_ag
+    if ag_on_d2d:
+        moe_need = max(
+            share_time([max(RS_ATTN_CSA, RS_ATTN_HCA)], bw_param),
+            share_time([max(AG_ATTN_CSA, AG_ATTN_HCA)], bw_d2d),
+        )
+    else:
+        moe_need = share_time([max(RS_ATTN_CSA, RS_ATTN_HCA), max(AG_ATTN_CSA, AG_ATTN_HCA)], bw_param)
     moe_ex = max(0.0, moe_need - 2 * LAST_MOE)
+    ag_moe_t = AG_MOE / (bw_d2d if ag_on_d2d else bw_ag)
+    ag_attn_t = max(AG_ATTN_CSA, AG_ATTN_HCA) / (bw_d2d if ag_on_d2d else bw_ag)
     fwd_ex = (
-        N_CSA * max(0.0, AG_MOE / bw_ag - LAST_ATTN_CSA)
-        + N_HCA * max(0.0, AG_MOE / bw_ag - LAST_ATTN_HCA)
-        + L * max(0.0, max(AG_ATTN_CSA, AG_ATTN_HCA) / bw_ag - LAST_MOE)
+        N_CSA * max(0.0, ag_moe_t - LAST_ATTN_CSA)
+        + N_HCA * max(0.0, ag_moe_t - LAST_ATTN_HCA)
+        + L * max(0.0, ag_attn_t - LAST_MOE)
     )
     start = AG_EMB / bw_ag + max(0.0, AG_ATTN_CSA / bw_ag - T_EMBED_FWD)
-    end = max(0.0, RS_ATTN_CSA / BW_OUT - T_EMBED_BWD) + RS_EMB / BW_OUT
+    end = max(0.0, RS_ATTN_CSA / bw_param - T_EMBED_BWD) + RS_EMB / bw_param
     return start + end + N_HCA * hca_ex + N_CSA * csa_ex + L * moe_ex + fwd_ex
 
 
@@ -358,40 +390,41 @@ def mfu_with(exposed, extra):
     return step, MODEL / (PEAK * step)
 
 
-EXPOSED_PARAM = fsdp_exposed(BW_OUT)
-EXPOSED_BUS = fsdp_exposed(BW_D2D80)
+EXPOSED_PARAM = fsdp_exposed(BW_OUT, BW_OUT, BW_IN, False)
+EXPOSED_CACHE = fsdp_exposed(BW_OUT, BW_OUT, BW_D2D80, False)
+EXPOSED_BUS = fsdp_exposed(BW_D2D80, BW_OUT, BW_D2D80, True)
 STEP_BASE, MFU_BASE = mfu_with(EXPOSED_PARAM, TIME_FULL)
 STEP_OPT1, MFU_OPT1 = mfu_with(EXPOSED_PARAM, TIME_H2D)
-STEP_OPT2, MFU_OPT2 = mfu_with(EXPOSED_PARAM, 0.0)
+STEP_OPT2, MFU_OPT2 = mfu_with(EXPOSED_CACHE, 0.0)
+STEP_POOL, MFU_POOL = mfu_with(EXPOSED_PARAM, TIME_H2D)
 STEP_OPT3, MFU_OPT3 = mfu_with(EXPOSED_BUS, 0.0)
 STEP_BUS_SEL, MFU_BUS_SEL = mfu_with(EXPOSED_BUS, TIME_SEL)
 STEP_BUS_FULL, MFU_BUS_FULL = mfu_with(EXPOSED_BUS, TIME_FULL)
-BW_CM = 200e9 * 0.95
+BW_CM = BW_PARAM_RAW * 0.95
 
 
-def grad_sync_time(bw_param):
-    ar = (
-        2 * (EXP_PER_SN - 1) / EXP_PER_SN * EXP_GRAD / BW_IN
-        + 2 * ((SN_PER_CP - 1) / SN_PER_CP) * EXP_GRAD / bw_param
-    )
+def grad_sync_time(bw_param, bw_d2d=None):
+    bw_d2d = BW_IN if bw_d2d is None else bw_d2d
+    ar = AR_INTRA_BYTES / bw_d2d + AR_INTER_BYTES / bw_param
     moe = L * (RS_MOE / bw_param + ar)
     attn = N_CSA * RS_ATTN_CSA / bw_param + N_HCA * RS_ATTN_HCA / bw_param
     emb = 2 * RS_EMB / bw_param
     return moe + attn + emb, ar
 
 
-def pipe_step(bw_param):
-    sync, ar = grad_sync_time(bw_param)
+def pipe_step(bw_param, bw_d2d=None):
+    bw_d2d = BW_D2D80 if bw_d2d is None else bw_d2d
+    sync, ar = grad_sync_time(bw_param, bw_d2d)
     start = AG_EMB / BW_D2D80 + max(0.0, AG_ATTN_CSA / BW_D2D80 - T_EMBED_FWD)
     bwd_wall = max(BWD_TIME, sync)
     step = FWD_TIME + bwd_wall + start
     return step, MODEL / (PEAK * step), sync, ar, max(0.0, sync - BWD_TIME)
 
 
-SYNC_160, AR_160 = grad_sync_time(BW_OUT)
-SYNC_190, AR_190 = grad_sync_time(BW_CM)
-STEP_OPT4, MFU_OPT4, _, _, TAIL_OPT4 = pipe_step(BW_OUT)
-STEP_OPT5, MFU_OPT5, _, _, TAIL_OPT5 = pipe_step(BW_CM)
+SYNC_160, AR_160 = grad_sync_time(BW_OUT, BW_D2D80)
+SYNC_190, AR_190 = grad_sync_time(BW_CM, BW_D2D80)
+STEP_OPT4, MFU_OPT4, _, _, TAIL_OPT4 = pipe_step(BW_OUT, BW_D2D80)
+STEP_OPT5, MFU_OPT5, _, _, TAIL_OPT5 = pipe_step(BW_CM, BW_D2D80)
 
 
 def rgb(value):
@@ -534,26 +567,26 @@ def build():
     foot = "8M   CP=4096  DP=256  EP=512  FSDP   不均衡度0.3   口径见末页"
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 1, f"HBM 约束下 MFU 最优：全部保留，卸载 {gb(OFF_ALL):.0f} GB，MFU {MFU_ALL*100:.1f}%", foot)
+    chrome(s, 1, f"HBM 约束下全保留：cache 路径并发均分后，MFU {MFU_OPT2*100:.1f}%", foot)
     card(s, 0.38, 0.72, 4.05, 1.55, "HBM",
          f"激活额度 {gb(ROOM):.1f} GB。\n取回双缓冲 {gb(RELOAD_BUF):.1f} GB。\n驻留上限 {gb(RESIDENT):.1f} GB。\n单卡卸载 {gb(OFF_ALL):.0f} GB。")
     card(s, 4.58, 0.72, 4.15, 1.55, "H2D",
-         f"峰值 {PEAK_HCA/1e9:.0f} GB/s。\n整段平均 {AVG_ALL/1e9:.0f} GB/s。\n峰值来自末段卡 HCA 分数。\n低于节点内 D2D 3600 GB/s。",
+         f"峰值 {PEAK_HCA/1e9:.0f} GB/s。\n整段平均 {AVG_ALL/1e9:.0f} GB/s。\n峰值来自末段卡 HCA 分数。\n低于 cache 路径并发均分后的 {BW_CACHE_SHARE/1e9:.0f} GB/s。",
          GOLD_BG, GOLD)
     card(s, 8.88, 0.72, 4.05, 1.55, "MFU",
-         f"全保留不重算 {MFU_ALL*100:.1f}%。\n选择性重计算 {MFU_SEL*100:.1f}%。\n全层重计算 {MFU_FULL*100:.1f}%。\n有用模型 FLOPs {MODEL/1e15:.2f} PFLOP。")
+         f"cache 路径全保留 {MFU_OPT2*100:.1f}%。\n优化 1 选择性重计算 {MFU_OPT1*100:.1f}%。\n基线全层重计算 {MFU_BASE*100:.1f}%。\n有用模型 FLOPs {MODEL/1e15:.2f} PFLOP。")
     rows = [
         ["策略", "单卡保留", "单卡卸载", "峰值 H2D", "平均 H2D", "规划 MFU"],
-        ["全保留，不重算", f"{gb(TOTAL_ACT):.0f} GB", f"{gb(OFF_ALL):.0f} GB", f"{PEAK_HCA/1e9:.0f} GB/s", f"{AVG_ALL/1e9:.0f} GB/s", f"{MFU_ALL*100:.1f}%"],
-        ["选择性重计算", f"{gb(KEEP_SEL):.0f} GB", f"{gb(OFF_SEL):.0f} GB", f"{PEAK_ROUTE/1e9:.0f} GB/s", f"{AVG_SEL/1e9:.0f} GB/s", f"{MFU_SEL*100:.1f}%"],
-        ["全层重计算", "约 12 GB 残差", "0", "0", "0", f"{MFU_FULL*100:.1f}%"],
+        ["cache 路径全保留", f"{gb(TOTAL_ACT):.0f} GB", f"{gb(OFF_ALL):.0f} GB", f"{PEAK_HCA/1e9:.0f} GB/s", f"{AVG_ALL/1e9:.0f} GB/s", f"{MFU_OPT2*100:.1f}%"],
+        ["优化 1 选择性重计算", f"{gb(KEEP_H2D):.0f} GB", "HCA 分数和 MoE 中间量重算", f"{PEAK_ROUTE/1e9:.0f} GB/s", "—", f"{MFU_OPT1*100:.1f}%"],
+        ["基线全层重计算", "约 12 GB 残差", "0", "0", "0", f"{MFU_BASE*100:.1f}%"],
     ]
     table(s, 0.38, 2.48, 12.55, 1.85, rows, [2.3, 1.8, 1.8, 2.0, 2.0, 2.65], 11)
     text(s, 0.38, 4.55, 12.55, 2.25,
          "卸载原则：前向把激活写入 DRAM；反向 H2D 取回时，数据要先落入 HBM。激活额度里要留出取回缓冲，驻留激活不能占满。\n"
-         "MFU 摸高时，凡是取回峰值不超过节点内 D2D 3600 GB/s 的激活都保留。本配置最高峰值是末段卡 HCA 分数 1186 GB/s，因此不重算。\n"
+         f"在网 cache + L1.5 路径上，D2D 效率 80%，与集合通信并发时均分，取回可用 {BW_CACHE_SHARE/1e9:.0f} GB/s。最高峰值是末段卡 HCA 分数 {PEAK_HCA/1e9:.0f} GB/s，因此不重算。\n"
          f"MFU = 有用模型 FLOPs /（3.6 PFLOPS × 末段热卡一步时间）。有用 FLOPs 按各 CP 卡因果平均、专家均衡计算，为 {MODEL/1e15:.2f} PFLOP。\n"
-         "全保留一步更短，所以 MFU 高于选择性重计算和全层重计算。选择性重计算仍重算 Indexer、HCA 分数和 MoE 中间量。",
+         "cache 路径全保留一步更短，所以 MFU 高于优化 1 和基线全层重计算。优化 1 仍重算 HCA 分数和 MoE 中间量。",
          12)
 
     s = prs.slides.add_slide(blank)
@@ -607,15 +640,15 @@ def build():
         ["vector", "180 TFLOPS", "RMSNorm、SwiGLU 等向量算子"],
         ["HBM 容量", "384 GB", f"分片训练状态 {gb(STATE):.2f} GB，预留 24 GB，激活额度 {gb(ROOM):.1f} GB"],
         ["HBM 访存", "38.4 TB/s", "计算与通信并发时，计算可用带宽扣除通信带宽"],
-        ["节点内带宽", "4 TB/s，效率 90%", f"有效 {BW_IN/1e9:.0f} GB/s；争抢时均分"],
-        ["节点间带宽", "200 GB/s，效率 80%", f"有效 {BW_OUT/1e9:.0f} GB/s"],
+        ["节点内带宽", "4 TB/s，效率 70%", f"有效 {BW_IN/1e9:.0f} GB/s；通信并发时均分"],
+        ["节点间带宽", "200 GB/s，效率 70%", f"有效 {BW_OUT/1e9:.0f} GB/s；通信并发时均分"],
         ["算力效率", "GEMM 80%，CSA 54.91%，HCA 71.39%", "效率只进入时间，不进入 MFU 分子"],
-        ["H2D 上限", "本次按可摸高到节点内 D2D", f"有效上限 {BW_IN/1e9:.0f} GB/s"],
+        ["H2D 上限", "cache 路径按 D2D 效率 80%", f"并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s"],
         ["序列 / 精度", "8M，激活和参数汇聚按 FP16", "梯度同步按 FP32；分片状态 18 字节/参数"],
     ]
     table(s, 0.28, 0.68, 12.75, 5.55, rows, [2.3, 5.0, 5.45], 10)
     text(s, 0.38, 6.35, 12.55, 0.55,
-         "节点内带宽用于超节点内 EP，以及稠密梯度在超节点内的归约。CP=4096 跨 2 个超节点，压缩 KV 汇聚走节点间 160 GB/s。FSDP 的 FP16 参数汇聚和 FP32 梯度 reduce-scatter 也走节点间带宽。",
+         f"节点内带宽用于超节点内 EP，以及稠密梯度在超节点内的归约。CP=4096 跨 2 个超节点，压缩 KV 汇聚走节点间 {BW_OUT/1e9:.0f} GB/s。FSDP 的 FP16 参数汇聚和 FP32 梯度 reduce-scatter 也走节点间带宽。同一平面上的通信并发时均分该平面带宽。",
          11)
 
     s = prs.slides.add_slide(blank)
@@ -756,7 +789,7 @@ def build():
     ]
     table(s, 0.28, 1.10, 12.75, 2.55, rows, [3.3, 2.7, 3.15, 3.6], 10)
     rows = [
-        ["阶段", "集合通信", "数据格式", "单卡通信量", "160 GB/s 时间"],
+        ["阶段", "集合通信", "数据格式", "单卡通信量", f"{BW_OUT/1e9:.0f} GB/s 时间"],
         ["前向，attention 一次", "AllGather 参数", "FP16，2 字节", f"CSA {gb(AG_ATTN_CSA):.2f} / HCA {gb(AG_ATTN_HCA):.2f} GB", f"{AG_ATTN_CSA/BW_OUT*1e3:.1f} / {AG_ATTN_HCA/BW_OUT*1e3:.1f} ms"],
         ["前向，MoE 一次", "AllGather 参数", "FP16，2 字节", f"{gb(AG_MOE):.2f} GB", f"{AG_MOE/BW_OUT*1e3:.1f} ms"],
         ["前向，61 层合计", "两次 AllGather", "FP16", f"{gb(L*GATHER):.1f} GB", f"{L*GATHER/BW_OUT:.2f} s"],
@@ -777,7 +810,7 @@ def build():
     s = prs.slides.add_slide(blank)
     chrome(s, 10, "FSDP 时序：attention 与 MoE 分开汇聚，按各自计算窗口判断掩盖", foot)
     text(s, 0.32, 0.58, 12.7, 0.40,
-         f"每层前向、反向各做两次 FP16 AllGather。attention 汇聚与上一层 MoE 重叠，MoE 汇聚与本层 attention 重叠。节点间链路按 160 GB/s 串行。MoE 汇聚含路由、共享专家和本卡 {EXP} 个专家。",
+         f"每层前向、反向各做两次 FP16 AllGather。attention 汇聚与上一层 MoE 重叠，MoE 汇聚与本层 attention 重叠。节点间链路按 {BW_OUT/1e9:.0f} GB/s，同一窗口内并发的通信均分带宽。MoE 汇聚含路由、共享专家和本卡 {EXP} 个专家。",
          12)
     text(s, 0.28, 1.02, 2.15, 0.22, "末段卡前向 HCA", 11, True, NAVY)
     rect(s, 2.50, 1.02, 3.15, 0.24, TEAL)
@@ -826,7 +859,7 @@ def build():
         ["H2D 落点", f"双缓冲 {gb(RELOAD_BUF):.1f} GB，驻留上限 {gb(RESIDENT):.1f} GB", "不留缓冲则取回数据没有 HBM 落点"],
         ["FSDP 临时权重", f"当前单元加预取约 {gb(AG_ATTN_CSA+AG_MOE):.1f} GB，放在 24 GB 预留", "完整权重用完后释放，只留分片"],
         ["全保留", "分数、中间量、投影都保留", f"卸载 {gb(OFF_ALL):.0f} GB，MFU {MFU_ALL*100:.1f}%"],
-        ["H2D 上限", "可摸高到节点内 D2D 3600 GB/s", "若只能到 160 GB/s，HCA 分数仍需重算"],
+        ["H2D 上限", f"cache 路径并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s", "内存池并发均分后不够 HCA 分数峰值，该档重算"],
         ["峰值窗口", "单层字节 / 该算子反向时间", "反向按前向 2 倍"],
         ["FSDP 精度", "AllGather 用 FP16 参数，ReduceScatter 用 FP32 梯度", "若梯度也按 FP16 同步，RS 字节减半"],
         ["FSDP 次数", "每层前向两次 AG，反向两次 AG，反向再按单元 RS", "前向释放完整权重后，反向必须再汇聚"],
@@ -880,21 +913,21 @@ def build():
          12)
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 13, "H2D 按 200 GB/s、效率 80%：选择性重计算的 MFU 摸高", foot)
+    chrome(s, 13, "H2D 按 160 GB/s：选择性重计算的 MFU 摸高", foot)
     text(s, 0.32, 0.62, 12.7, 0.46,
-         f"H2D 有效带宽 = 200 × 80% = {BW_H2D/1e9:.0f} GB/s。取回峰值高于这条带宽的激活改为重计算，其余保留。FSDP 参数预取仍走参数面 160 GB/s。",
+         f"优化 1 的 H2D 有效带宽保持 {BW_H2D/1e9:.0f} GB/s。取回峰值高于这条带宽的激活改为重计算，其余保留。FSDP 参数预取仍走参数面 {BW_OUT/1e9:.0f} GB/s。",
          12)
     rows = [
-        ["激活", "取回峰值", "相对 160 GB/s", "本页处理"],
+        ["激活", "取回峰值", f"相对 {BW_H2D/1e9:.0f} GB/s", "本页处理"],
         ["HCA 分数", f"{PEAK_HCA/1e9:.0f} GB/s", "高于上限", "重计算"],
         ["MoE 中间量", f"{PEAK_MOE_MID/1e9:.0f} GB/s", "高于上限", "重计算"],
         ["Indexer 分数", f"{PEAK_IDX/1e9:.0f} GB/s", "低于上限", "保留并卸载"],
         ["路由专家输入", f"{PEAK_ROUTE/1e9:.0f} GB/s", "低于上限", "保留并卸载"],
-        ["CSA 分数、投影、压缩 KV", "均低于 160 GB/s", "低于上限", "保留"],
+        ["CSA 分数、投影、压缩 KV", f"均低于 {BW_H2D/1e9:.0f} GB/s", "低于上限", "保留"],
     ]
     table(s, 0.28, 1.16, 12.75, 2.45, rows, [3.3, 2.5, 3.2, 3.75], 11)
     rows = [
-        ["项目", "全部重计算", "H2D 160 GB/s 选择性重计算", "H2D 足够时全保留"],
+        ["项目", "全部重计算", "H2D 160 GB/s 选择性重计算", "cache 路径全保留"],
         ["重计算内容", "除残差外全部重算", "HCA 分数、MoE 中间量", "无"],
         ["重计算时间", f"{TIME_FULL:.2f} s", f"{TIME_H2D:.2f} s", "0"],
         ["一步时间", f"{STEP_BASE:.2f} s", f"{STEP_OPT1:.2f} s", f"{STEP_OPT2:.2f} s"],
@@ -906,17 +939,17 @@ def build():
          f"选择性重计算时间 = HCA 分数重算 {T_HCA:.2f} s + MoE 中间量重算 {T_MOE:.2f} s = {TIME_H2D:.2f} s。"
          f"保留激活 {gb(KEEP_H2D):.0f} GB，HBM 放不下的部分卸载到外部存储。\n"
          f"在 160 GB/s 限制下，选择性重计算把 MFU 从全部重计算的 {MFU_BASE*100:.1f}% 提到 {MFU_OPT1*100:.1f}%。"
-         f"若 H2D 能到 D2D，全保留可到 {MFU_OPT2*100:.1f}%，但那一档要求峰值 {PEAK_HCA/1e9:.0f} GB/s。",
+         f"cache 路径并发均分后仍高于峰值 {PEAK_HCA/1e9:.0f} GB/s，全保留可到 {MFU_OPT2*100:.1f}%。",
          12)
 
     s = prs.slides.add_slide(blank)
-    chrome(s, 14, "FSDP 参数预取：参数面 160 GB/s 与总线平面 3200 GB/s", foot)
+    chrome(s, 14, f"FSDP 参数预取：参数面 {BW_OUT/1e9:.0f} GB/s 与总线平面 {BW_D2D80/1e9:.0f} GB/s", foot)
     text(s, 0.32, 0.62, 12.7, 0.50,
-         "参数面按节点间 200 GB/s、效率 80%，有效 160 GB/s。总线平面按节点内 D2D 4 TB/s、效率 80%，有效 3200 GB/s。梯度 ReduceScatter 和专家归约仍走参数面。这里只改前向、反向的参数预取带宽。",
+         f"参数面按节点间 200 GB/s、效率 70%，有效 {BW_OUT/1e9:.0f} GB/s。总线平面按节点内 D2D 4 TB/s、效率 80%，有效 {BW_D2D80/1e9:.0f} GB/s。梯度 ReduceScatter 和专家归约仍走参数面。同一窗口并发通信均分带宽。这里只改前向、反向的参数预取带宽。",
          12)
     rows = [
         ["项目", "参数面预取", "总线平面预取"],
-        ["有效带宽", "160 GB/s", "3200 GB/s"],
+        ["有效带宽", f"{BW_OUT/1e9:.0f} GB/s", f"{BW_D2D80/1e9:.0f} GB/s"],
         ["MoE 参数汇聚", f"{gb(AG_MOE):.2f} GB，{AG_MOE/BW_OUT*1e3:.1f} ms", f"{gb(AG_MOE):.2f} GB，{AG_MOE/BW_D2D80*1e3:.2f} ms"],
         ["CSA attention 汇聚", f"{gb(AG_ATTN_CSA):.2f} GB，{AG_ATTN_CSA/BW_OUT*1e3:.1f} ms", f"{gb(AG_ATTN_CSA):.2f} GB，{AG_ATTN_CSA/BW_D2D80*1e3:.2f} ms"],
         ["末段卡前向", "MoE 汇聚可被 HCA attention 盖住", "汇聚不到 1 ms，前向可盖住"],
@@ -936,24 +969,33 @@ def build():
     chrome(s, 15, "优化叠加：重计算、卸载、预取和梯度同步", foot)
     rows = [
         ["阶段", "做法", "一步时间", "MFU", "相对上一档"],
-        ["基线", "全部重计算，参数预取走参数面 160 GB/s", f"{STEP_BASE:.2f} s", f"{MFU_BASE*100:.1f}%", "—"],
+        ["基线", f"全部重计算，参数面和 D2D 效率 70%，并发均分", f"{STEP_BASE:.2f} s", f"{MFU_BASE*100:.1f}%", "—"],
         ["优化 1", "H2D 160 GB/s，只重算超带宽的激活", f"{STEP_OPT1:.2f} s", f"{MFU_OPT1*100:.1f}%", f"+{(MFU_OPT1-MFU_BASE)*100:.1f}"],
-        ["优化 2", "在网 cache + L1.5 卸载激活，取回走 D2D 80%", f"{STEP_OPT2:.2f} s", f"{MFU_OPT2*100:.1f}%", f"+{(MFU_OPT2-MFU_OPT1)*100:.1f}"],
-        ["优化 3", "FSDP 参数预取改走 D2D 80%", f"{STEP_OPT3:.2f} s", f"{MFU_OPT3*100:.1f}%", f"+{(MFU_OPT3-MFU_OPT2)*100:.1f}"],
-        ["优化 4", "用后续层反向计算掩盖梯度同步", f"{STEP_OPT4:.2f} s", f"{MFU_OPT4*100:.1f}%", f"+{(MFU_OPT4-MFU_OPT3)*100:.1f}"],
-        ["优化 5", "参数面梯度同步按 200 GB/s × 95%", f"{STEP_OPT5:.2f} s", f"{MFU_OPT5*100:.1f}%", f"+{(MFU_OPT5-MFU_OPT4)*100:.1f}"],
+        ["优化 2", f"在网 cache + L1.5，D2D 效率 80%，并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s", f"{STEP_OPT2:.2f} s", f"{MFU_OPT2*100:.1f}%", f"+{(MFU_OPT2-MFU_OPT1)*100:.1f}"],
+        ["优化 3", f"激活卸载到内存池，带宽 D2D/8、效率 70%，并发均分后 {BW_POOL_SHARE/1e9:.0f} GB/s", f"{STEP_POOL:.2f} s", f"{MFU_POOL*100:.1f}%", f"{(MFU_POOL-MFU_OPT2)*100:+.1f}"],
+        ["优化 4", "FSDP 参数预取改走 D2D 80%", f"{STEP_OPT3:.2f} s", f"{MFU_OPT3*100:.1f}%", f"+{(MFU_OPT3-MFU_POOL)*100:.1f}"],
+        ["优化 5", "用后续层反向计算掩盖梯度同步", f"{STEP_OPT4:.2f} s", f"{MFU_OPT4*100:.1f}%", f"+{(MFU_OPT4-MFU_OPT3)*100:.1f}"],
+        ["优化 6", "参数面梯度同步按 200 GB/s × 95%", f"{STEP_OPT5:.2f} s", f"{MFU_OPT5*100:.1f}%", f"+{(MFU_OPT5-MFU_OPT4)*100:.1f}"],
     ]
-    table(s, 0.22, 0.66, 12.88, 3.15, rows, [1.4, 6.3, 1.7, 1.5, 1.98], 10)
-    text(s, 0.32, 3.95, 12.7, 2.85,
-         f"优化 4：梯度同步不再卡在本层 attention 反向窗口，而是和第 i-1 层及更早的反向计算重叠，优化器前再等待。参数面仍按 160 GB/s。\n"
-         f"这时 61 层梯度同步合计 {SYNC_160:.2f} s，反向计算 {BWD_TIME:.2f} s，同步多出 {TAIL_OPT4*1e3:.0f} ms。一步 {STEP_OPT4:.2f} s，MFU {MFU_OPT4*100:.1f}%。\n"
-         f"优化 5：AI CM 把参数面有效吞吐提到 200 GB/s × 95% = {BW_CM/1e9:.0f} GB/s。只改梯度同步里走参数面的部分，专家归约的节点内一段仍走 D2D。\n"
-         f"梯度同步降到 {SYNC_190:.2f} s，短于反向计算 {BWD_TIME:.2f} s，同步可以全部盖住。一步 {STEP_OPT5:.2f} s，MFU {MFU_OPT5*100:.1f}%。\n"
-         f"从基线 {MFU_BASE*100:.1f}% 叠加到优化 5，MFU 到 {MFU_OPT5*100:.1f}%，共增加 {(MFU_OPT5-MFU_BASE)*100:.1f} 个百分点。优化 5 之后，一步时间回到末段卡的前向加反向计算。",
-         12)
+    table(s, 0.22, 0.64, 12.88, 3.55, rows, [1.25, 6.55, 1.55, 1.45, 2.08], 9)
+    text(s, 0.32, 4.28, 12.7, 2.55,
+         f"基线：参数面 200 GB/s × 70% = {BW_OUT/1e9:.0f} GB/s，D2D 4 TB/s × 70% = {BW_IN/1e9:.0f} GB/s。同一窗口内并发通信均分该平面带宽。\n"
+         f"优化 2：cache 路径并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s，高于 HCA 分数峰值 {PEAK_HCA/1e9:.0f} GB/s，激活全保留。\n"
+         f"优化 3：内存池 4 TB/s / 8 × 70% = {BW_POOL/1e9:.0f} GB/s，并发均分后 {BW_POOL_SHARE/1e9:.0f} GB/s，低于 HCA 分数和 MoE 中间量峰值，这两项重算。\n"
+         f"优化 5：梯度同步与更早的反向计算重叠。参数面仍按 {BW_OUT/1e9:.0f} GB/s。同步 {SYNC_160:.2f} s，反向 {BWD_TIME:.2f} s，尾部 {TAIL_OPT4*1e3:.0f} ms。\n"
+         f"优化 6：参数面 200 GB/s × 95% = {BW_CM/1e9:.0f} GB/s，同步 {SYNC_190:.2f} s。从基线 {MFU_BASE*100:.1f}% 到 {MFU_OPT5*100:.1f}%，增加 {(MFU_OPT5-MFU_BASE)*100:.1f} 个百分点。",
+         11)
 
     def exposed_parts(bw_ag):
-        need = MOE_SYNC + AG_MOE / bw_ag
+        ag_on_d2d = bw_ag == BW_D2D80
+        bw_d2d = BW_D2D80 if ag_on_d2d or bw_ag == BW_OUT and False else (BW_D2D80 if ag_on_d2d else BW_IN)
+        param = [RS_MOE, AR_INTER_BYTES]
+        d2d = [AR_INTRA_BYTES]
+        if ag_on_d2d:
+            d2d.append(AG_MOE)
+        else:
+            param.append(AG_MOE)
+        need = max(share_time(param, BW_OUT), share_time(d2d, BW_D2D80 if ag_on_d2d else BW_IN))
         return {
             "HCA 反向窗口": N_HCA * max(0.0, need - 2 * LAST_ATTN_HCA),
             "CSA 反向窗口": N_CSA * max(0.0, need - 2 * LAST_ATTN_CSA),
@@ -966,9 +1008,10 @@ def build():
         ("基线", STEP_BASE, exposed_parts(BW_OUT)),
         ("优化1", STEP_OPT1, exposed_parts(BW_OUT)),
         ("优化2", STEP_OPT2, exposed_parts(BW_OUT)),
-        ("优化3", STEP_OPT3, exposed_parts(BW_D2D80)),
-        ("优化4", STEP_OPT4, {"同步尾部": TAIL_OPT4, "步首汇聚": start_bus}),
-        ("优化5", STEP_OPT5, {"步首汇聚": start_bus}),
+        ("优化3", STEP_POOL, exposed_parts(BW_OUT)),
+        ("优化4", STEP_OPT3, exposed_parts(BW_D2D80)),
+        ("优化5", STEP_OPT4, {"同步尾部": TAIL_OPT4, "步首汇聚": start_bus}),
+        ("优化6", STEP_OPT5, {"步首汇聚": start_bus}),
     ]
 
     s = prs.slides.add_slide(blank)
@@ -978,20 +1021,21 @@ def build():
         exposed = sum(parts.values())
         mfu = MODEL / (PEAK * step)
         rows.append([name, f"{step:.2f} s", f"{exposed*1e3:.0f} ms", f"{exposed/step*100:.1f}%", f"{mfu*100:.1f}%"])
-    table(s, 0.22, 0.62, 12.88, 2.05, rows, [1.8, 2.4, 3.2, 2.6, 2.88], 10)
-    text(s, 0.28, 2.70, 12.7, 0.28,
-         "饼图是该档不可掩盖通信的构成。优化 1、2 与基线时间相同，一步变短后占比上升。优化 5 只剩步首嵌入汇聚。",
+    table(s, 0.22, 0.62, 12.88, 2.35, rows, [1.8, 2.4, 3.2, 2.6, 2.88], 9)
+    text(s, 0.28, 3.02, 12.7, 0.26,
+         "饼图是该档不可掩盖通信的构成。优化 6 只剩步首嵌入汇聚。",
          11)
     for i, (name, step, parts) in enumerate(stages):
-        col, row = i % 3, i // 3
-        x = 0.20 + col * 4.35
-        y = 3.02 + row * 1.95
+        col, row = i % 4, i // 4
+        x = 0.12 + col * 3.30
+        y = 3.30 + row * 1.85
         exposed = sum(parts.values())
         detail = "，".join(f"{k} {v*1e3:.0f} ms" for k, v in parts.items() if v > 0)
-        text(s, x, y, 4.15, 0.36, f"{name} 占一步 {exposed/step*100:.1f}%\n{detail}", 9, True, NAVY, PP_ALIGN.CENTER)
+        text(s, x, y, 3.15, 0.34, f"{name} 占一步 {exposed/step*100:.1f}%\n{detail}", 8, True, NAVY, PP_ALIGN.CENTER)
         labels = [k for k, v in parts.items() if v > 0]
         values = [v for v in parts.values() if v > 0]
-        pie(s, x, y + 0.34, 4.15, 1.55, labels, values, legend=False)
+        if labels:
+            pie(s, x, y + 0.32, 3.15, 1.45, labels, values, legend=False)
 
     s = prs.slides.add_slide(blank)
     chrome(s, 17, f"峰值反向之后，FSDP 训练状态留 {gb(FSDP_STATE_CAP):.2f} GB，专家分片预留 {gb(EXPERT_FSDP_RESERVE):.2f} GB", foot)

@@ -312,6 +312,27 @@ PEAK_IDX = (T * vis_idx(CP - 1) * B) / (2 * LAST["t_csa"])
 PEAK_CSA_SCORE = (T * (TOPK_IDX + WIN) * HEADS * B) / (2 * LAST["t_csa"])
 MOE_MID_LAYER = RT * 2 * INTER * B + RT * INTER * B + RT * H * B + T * 2 * INTER * B + T * INTER * B
 PEAK_MOE_MID = MOE_MID_LAYER / (2 * LAST["t_moe"])
+# Complete HBM reservation at the HCA-attention backward peak.
+# Prefetched FSDP weights stay inside RESERVE. The remainder is the FSDP state budget.
+HBM_PRIORITY = (
+    ACT["mHC 残差"] + ACT["CSA 压缩 KV"] + ACT["Indexer key"] + ACT["HCA 压缩 KV"]
+    + ACT["注意力输出"] + ACT["Q latent"] + ACT["共享专家输入"]
+)
+HCA_ATTN_OFF = HCA_SCORE_LAYER + T * HEADS * HD * B + T * O_GROUPS * O_LORA * B + 2 * T * H * B
+HCA_LAYER_OFF = HCA_ATTN_OFF + MOE_MID_LAYER + RT * H * B
+HCA_BWD_GRAD = (
+    HCA_SCORE_LAYER + T * HEADS * HD * B + T * HEADS * HD * B + T * O_GROUPS * O_LORA * B
+    + (S // 128) * HD * B + HC * T * H * B + T * Q_LORA * B
+)
+HBM_PEAK = HBM_PRIORITY + HCA_ATTN_OFF + HCA_LAYER_OFF + HCA_BWD_GRAD + RESERVE + CP_BYTES
+FSDP_STATE_CAP = HBM - HBM_PEAK
+DENSE_SHARD = SN
+EXPERT_SHARD = 32
+DENSE_STATE = P_DENSE / DENSE_SHARD * STATE_BYTES
+EXPERT_FSDP_RESERVE = FSDP_STATE_CAP - DENSE_STATE
+EXPERT_STATE_32 = P_EXP / EXPERT_SHARD * STATE_BYTES
+EXPERT_STATE_16 = P_EXP / 16 * STATE_BYTES
+FSDP_STATE_32 = DENSE_STATE + EXPERT_STATE_32
 TIME_H2D = T_HCA + T_MOE
 KEEP_H2D = TOTAL_ACT - ACT["HCA 分数"] - ACT["MoE 中间量"]
 
@@ -972,6 +993,35 @@ def build():
         values = [v for v in parts.values() if v > 0]
         pie(s, x, y + 0.34, 4.15, 1.55, labels, values, legend=False)
 
+    s = prs.slides.add_slide(blank)
+    chrome(s, 17, f"峰值反向之后，FSDP 训练状态留 {gb(FSDP_STATE_CAP):.2f} GB，专家分片预留 {gb(EXPERT_FSDP_RESERVE):.2f} GB", foot)
+    card(s, 0.28, 0.66, 4.20, 1.42, "原则 1  按峰值分配",
+         "容量由同时存活的数据决定。\n峰值在末段卡 HCA attention 反向。\n前向、MoE 反向都低于这一拍。")
+    card(s, 4.58, 0.66, 4.20, 1.42, "原则 2  先留落点",
+         "无重计算先留驻留、消费、预取。\n激活梯度、CP 汇聚和 FSDP 工作区一起留。\n提前 AG 的完整权重放在 24 GB 预留里。",
+         GOLD_BG, GOLD)
+    card(s, 8.88, 0.66, 4.16, 1.42, "原则 3  剩余给 FSDP",
+         f"384 − 峰值 {gb(HBM_PEAK):.2f} = {gb(FSDP_STATE_CAP):.2f} GB。\n稠密切到超节点内 2048 卡，占 {gb(DENSE_STATE):.2f} GB。\n专家分片预留 {gb(EXPERT_FSDP_RESERVE):.2f} GB。",
+         BLUE_BG, NAVY)
+    rows = [
+        ["HCA attention 反向同时占用", "容量", "落地位置"],
+        ["优先驻留激活", f"{gb(HBM_PRIORITY):.2f} GB", "残差、压缩 KV、Indexer key、注意力输出、Q latent、共享专家输入"],
+        ["本层 HCA 消费缓冲", f"{gb(HCA_ATTN_OFF):.2f} GB", "HCA 分数及本层投影，反向正在使用"],
+        ["上一层整层预取", f"{gb(HCA_LAYER_OFF):.2f} GB", "下一层反向开始前取回，含 HCA 分数和 MoE 中间量"],
+        ["激活梯度，含 dScore", f"{gb(HCA_BWD_GRAD):.2f} GB", "分数按完整张量保存，梯度按同样形状预留"],
+        ["FSDP 工作区", "24.00 GB", "当前完整权重、预取权重、FP32 梯度和未完成的 MoE 同步"],
+        ["CP 汇聚缓冲", f"{gb(CP_BYTES):.2f} GB", "压缩 KV 与 Indexer key 的跨卡汇聚落点"],
+        ["峰值合计", f"{gb(HBM_PEAK):.2f} GB", f"训练状态上限 {gb(FSDP_STATE_CAP):.2f} GB"],
+    ]
+    table(s, 0.28, 2.20, 12.76, 3.15, rows, [3.15, 1.70, 7.91], 10)
+    rows = [
+        ["落地", "分片组", "训练状态", "通信范围", "相对上限"],
+        ["稠密参数", "2048", f"{gb(DENSE_STATE):.2f} GB", "同一超节点内的 CP 卡", "先从状态上限扣除"],
+        ["路由专家", "32", f"{gb(EXPERT_STATE_32):.2f} GB", "4 个 DP 副本，同一专家的持有卡", f"落在 {gb(EXPERT_FSDP_RESERVE):.2f} GB 内，余 {gb(FSDP_STATE_CAP-FSDP_STATE_32):.2f} GB"],
+        ["路由专家对照", "16", f"{gb(EXPERT_STATE_16):.2f} GB", "2 个 DP 副本", f"超出 {gb(DENSE_STATE+EXPERT_STATE_16-FSDP_STATE_CAP):.2f} GB，不采用"],
+    ]
+    table(s, 0.28, 5.46, 12.76, 1.48, rows, [1.70, 1.15, 1.55, 4.15, 4.21], 10)
+
     prs.save(OUT)
     print(f"saved {OUT}")
     print(f"ROOM {gb(ROOM):.1f} RESIDENT {gb(RESIDENT):.1f} BUF {gb(RELOAD_BUF):.1f} TOTAL {gb(TOTAL_ACT):.1f} OFF {gb(OFF_ALL):.1f} AVG {AVG_ALL/1e9:.1f} MFU {MFU_ALL*100:.2f}")
@@ -981,6 +1031,7 @@ def build():
     print(f"BWD moe need {MOE_BWD_NEED_HCA*1e3:.1f} window {2*LAST_MOE*1e3:.1f} hca need {HCA_BWD_NEED*1e3:.1f} window {2*LAST_ATTN_HCA*1e3:.1f}")
     print(f"OPT4 step {STEP_OPT4:.3f} MFU {MFU_OPT4*100:.2f} sync {SYNC_160:.3f} tail {TAIL_OPT4*1e3:.1f}")
     print(f"OPT5 step {STEP_OPT5:.3f} MFU {MFU_OPT5*100:.2f} sync {SYNC_190:.3f} tail {TAIL_OPT5*1e3:.1f}")
+    print(f"HBM_PEAK {gb(HBM_PEAK):.2f} STATE_CAP {gb(FSDP_STATE_CAP):.2f} EXPERT_RESERVE {gb(EXPERT_FSDP_RESERVE):.2f} STATE32 {gb(FSDP_STATE_32):.2f}")
 
 
 if __name__ == "__main__":

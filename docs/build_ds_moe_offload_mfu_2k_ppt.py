@@ -202,6 +202,7 @@ AG_MOE = GATHER_EXP + GATHER_SHARE
 RS_ATTN_CSA = P_CSA * RS_BYTES
 RS_ATTN_HCA = P_HCA * RS_BYTES
 RS_MOE = (EXP * 3 * H * INTER + 3 * H * INTER + H * E) * RS_BYTES
+RS_SHARE = (3 * H * INTER + H * E) * RS_BYTES
 LAST_ATTN_CSA = LAST["t_csa"] + T_ELEM
 LAST_ATTN_HCA = LAST["t_hca"] + T_ELEM
 LAST_MOE = LAST["t_moe"]
@@ -219,15 +220,30 @@ else:
         2 * (EXP_PER_SN - 1) / EXP_PER_SN * EXP_GRAD / BW_IN
         + 2 * ((SN_PER_CP - 1) / SN_PER_CP) * EXP_GRAD / BW_OUT
     )
-MOE_SYNC = RS_MOE / BW_OUT + EXP_AR_LAYER
+def hier_dense_rs(grad_bytes, bw_d2d, bw_param):
+    # Same dense weights sit on every card of the replica. One supernode holds SN of them.
+    intra = grad_bytes / bw_d2d
+    inter_replica = (grad_bytes / SN) * 2 * ((SN_PER_CP - 1) / SN_PER_CP) / bw_param
+    inter_dp = (grad_bytes / SN) * (DP - 1) / DP / bw_param
+    return intra + inter_replica + inter_dp
+
+
+def hier_expert_rs(bw_param):
+    # Holders have already reduced the expert gradient. DP peers are in different supernodes.
+    return EXP_GRAD * (DP - 1) / DP / bw_param
+
+
+MOE_SYNC = EXP_AR_LAYER + hier_expert_rs(BW_OUT) + hier_dense_rs(RS_SHARE, BW_IN, BW_OUT)
+ATTN_SYNC_CSA = hier_dense_rs(RS_ATTN_CSA, BW_IN, BW_OUT)
+ATTN_SYNC_HCA = hier_dense_rs(RS_ATTN_HCA, BW_IN, BW_OUT)
 # Backward attention window must finish this layer's MoE sync and prefetch
 # the previous layer's MoE weights. HCA attention backward is the tight window.
 HCA_BWD_NEED = MOE_SYNC + AG_MOE / BW_OUT
 CSA_BWD_NEED = MOE_SYNC + AG_MOE / BW_OUT
 HCA_BWD_EXPOSE = max(0.0, HCA_BWD_NEED - 2 * LAST_ATTN_HCA)
 CSA_BWD_EXPOSE = max(0.0, CSA_BWD_NEED - 2 * LAST_ATTN_CSA)
-MOE_BWD_NEED_CSA = RS_ATTN_CSA / BW_OUT + AG_ATTN_CSA / BW_OUT
-MOE_BWD_NEED_HCA = RS_ATTN_HCA / BW_OUT + AG_ATTN_HCA / BW_OUT
+MOE_BWD_NEED_CSA = ATTN_SYNC_CSA + AG_ATTN_CSA / BW_OUT
+MOE_BWD_NEED_HCA = ATTN_SYNC_HCA + AG_ATTN_HCA / BW_OUT
 MOE_BWD_EXPOSE = max(0.0, max(MOE_BWD_NEED_CSA, MOE_BWD_NEED_HCA) - 2 * LAST_MOE)
 # Layer 1 is taken as CSA, so every HCA attention-backward window also prefetches
 # the preceding layer's MoE weights.
@@ -237,7 +253,7 @@ EXPOSE_MOE_BWD = L * MOE_BWD_EXPOSE
 # Step start: embedding AG, then layer-1 attention AG that embedding forward cannot cover.
 EXPOSE_START = AG_EMB / BW_OUT + max(0.0, AG_ATTN_CSA / BW_OUT - T_EMBED_FWD)
 # Step end: layer-1 attention RS left after embedding backward, then embedding RS.
-EXPOSE_END = max(0.0, RS_ATTN_CSA / BW_OUT - T_EMBED_BWD) + RS_EMB / BW_OUT
+EXPOSE_END = max(0.0, ATTN_SYNC_CSA - T_EMBED_BWD) + hier_dense_rs(RS_EMB, BW_IN, BW_OUT)
 EXPOSED = EXPOSE_START + EXPOSE_END + EXPOSE_HCA + EXPOSE_CSA + EXPOSE_MOE_BWD
 DENSE_LAYER_GRAD = (P_ATTN + P_ROUTER + P_SHARED) / L * RS_BYTES
 CP_INTRA = DENSE_LAYER_GRAD / BW_IN
@@ -353,25 +369,43 @@ def share_time(flows, bw):
     return max(flows) / (bw / len(flows))
 
 
+SYNC_D2D = (AR_INTRA_BYTES + RS_MOE) / BW_IN
+SYNC_PARAM = (
+    AR_INTER_BYTES
+    + EXP_GRAD * (DP - 1) / DP
+    + (RS_SHARE / SN) * ((DP - 1) / DP + 2 * ((SN_PER_CP - 1) / SN_PER_CP))
+) / BW_OUT
+HCA_BWD_NEED = SYNC_D2D + share_time([SYNC_PARAM * BW_OUT, AG_MOE], BW_OUT)
+CSA_BWD_NEED = HCA_BWD_NEED
+HCA_BWD_EXPOSE = max(0.0, HCA_BWD_NEED - 2 * LAST_ATTN_HCA)
+CSA_BWD_EXPOSE = max(0.0, CSA_BWD_NEED - 2 * LAST_ATTN_CSA)
+EXPOSE_HCA = N_HCA * HCA_BWD_EXPOSE
+EXPOSE_CSA = N_CSA * CSA_BWD_EXPOSE
+EXPOSED = EXPOSE_START + EXPOSE_END + EXPOSE_HCA + EXPOSE_CSA + EXPOSE_MOE_BWD
+
+
 def fsdp_exposed(bw_ag, bw_param=None, bw_d2d=None, ag_on_d2d=False):
     bw_param = BW_OUT if bw_param is None else bw_param
     bw_d2d = BW_IN if bw_d2d is None else bw_d2d
-    param = [RS_MOE, AR_INTER_BYTES]
-    d2d = [AR_INTRA_BYTES]
+    # Hierarchical sync is staged: intra-supernode on D2D, then cross-supernode on the parameter plane.
+    # Parameter-plane prefetch overlaps the cross-supernode stage and splits that plane when concurrent.
+    sync_d2d = (AR_INTRA_BYTES + RS_SHARE + (RS_MOE - RS_SHARE)) / bw_d2d
+    sync_param = (
+        AR_INTER_BYTES
+        + EXP_GRAD * (DP - 1) / DP
+        + (RS_SHARE / SN) * ((DP - 1) / DP + 2 * ((SN_PER_CP - 1) / SN_PER_CP))
+    ) / bw_param
     if ag_on_d2d:
-        d2d.append(AG_MOE)
+        need = sync_d2d + max(sync_param, AG_MOE / bw_d2d)
     else:
-        param.append(AG_MOE)
-    need = max(share_time(param, bw_param), share_time(d2d, bw_d2d))
+        need = sync_d2d + share_time([sync_param * bw_param, AG_MOE], bw_param)
     hca_ex = max(0.0, need - 2 * LAST_ATTN_HCA)
     csa_ex = max(0.0, need - 2 * LAST_ATTN_CSA)
+    attn_sync = max(ATTN_SYNC_CSA, ATTN_SYNC_HCA)
     if ag_on_d2d:
-        moe_need = max(
-            share_time([max(RS_ATTN_CSA, RS_ATTN_HCA)], bw_param),
-            share_time([max(AG_ATTN_CSA, AG_ATTN_HCA)], bw_d2d),
-        )
+        moe_need = max(attn_sync, max(AG_ATTN_CSA, AG_ATTN_HCA) / bw_d2d)
     else:
-        moe_need = share_time([max(RS_ATTN_CSA, RS_ATTN_HCA), max(AG_ATTN_CSA, AG_ATTN_HCA)], bw_param)
+        moe_need = attn_sync + max(AG_ATTN_CSA, AG_ATTN_HCA) / bw_param
     moe_ex = max(0.0, moe_need - 2 * LAST_MOE)
     ag_moe_t = AG_MOE / (bw_d2d if ag_on_d2d else bw_ag)
     ag_attn_t = max(AG_ATTN_CSA, AG_ATTN_HCA) / (bw_d2d if ag_on_d2d else bw_ag)
@@ -381,7 +415,7 @@ def fsdp_exposed(bw_ag, bw_param=None, bw_d2d=None, ag_on_d2d=False):
         + L * max(0.0, ag_attn_t - LAST_MOE)
     )
     start = AG_EMB / bw_ag + max(0.0, AG_ATTN_CSA / bw_ag - T_EMBED_FWD)
-    end = max(0.0, RS_ATTN_CSA / bw_param - T_EMBED_BWD) + RS_EMB / bw_param
+    end = max(0.0, hier_dense_rs(RS_ATTN_CSA, bw_d2d, bw_param) - T_EMBED_BWD) + hier_dense_rs(RS_EMB, bw_d2d, bw_param)
     return start + end + N_HCA * hca_ex + N_CSA * csa_ex + L * moe_ex + fwd_ex
 
 
@@ -406,9 +440,9 @@ BW_CM = BW_PARAM_RAW * 0.95
 def grad_sync_time(bw_param, bw_d2d=None):
     bw_d2d = BW_IN if bw_d2d is None else bw_d2d
     ar = AR_INTRA_BYTES / bw_d2d + AR_INTER_BYTES / bw_param
-    moe = L * (RS_MOE / bw_param + ar)
-    attn = N_CSA * RS_ATTN_CSA / bw_param + N_HCA * RS_ATTN_HCA / bw_param
-    emb = 2 * RS_EMB / bw_param
+    moe = L * (hier_expert_rs(bw_param) + hier_dense_rs(RS_SHARE, bw_d2d, bw_param) + ar)
+    attn = N_CSA * hier_dense_rs(RS_ATTN_CSA, bw_d2d, bw_param) + N_HCA * hier_dense_rs(RS_ATTN_HCA, bw_d2d, bw_param)
+    emb = 2 * hier_dense_rs(RS_EMB, bw_d2d, bw_param)
     return moe + attn + emb, ar
 
 
@@ -843,7 +877,7 @@ def build():
     ]
     table(s, 0.22, 2.24, 12.88, 2.55, rows, [2.35, 3.55, 4.55, 2.43], 10)
     text(s, 0.28, 4.90, 12.75, 1.95,
-         f"MoE 反向同步 = FP32 ReduceScatter {RS_MOE/BW_OUT*1e3:.1f} ms + {EXP_REP} 张持有卡专家归约 {EXP_AR_LAYER*1e3:.1f} ms = {MOE_SYNC*1e3:.1f} ms，再加上一层 MoE 预取 {AG_MOE/BW_OUT*1e3:.1f} ms，合计 {HCA_BWD_NEED*1e3:.1f} ms。"
+         f"MoE 反向同步按层次化计算：超节点内专家归约和稠密 ReduceScatter 走 D2D，跨超节点专家 ReduceScatter 走参数面，合计 {MOE_SYNC*1e3:.1f} ms。再加上一层 MoE 预取 {AG_MOE/BW_OUT*1e3:.1f} ms，合计 {HCA_BWD_NEED*1e3:.1f} ms。"
          f"末段卡 HCA attention 反向 {2*LAST_ATTN_HCA*1e3:.1f} ms，31 层共露出 {EXPOSE_HCA*1e3:.1f} ms。CSA attention 反向 {2*LAST_ATTN_CSA*1e3:.1f} ms，30 层共露出 {EXPOSE_CSA*1e3:.1f} ms。\n"
          f"步首露出 {EXPOSE_START*1e3:.1f} ms：嵌入汇聚 {AG_EMB/BW_OUT*1e3:.1f} ms，加上第 1 层 attention 汇聚里嵌入前向盖不住的部分。步尾露出 {EXPOSE_END*1e3:.1f} ms：第 1 层 attention 的 FP32 同步和嵌入同步。按第 1 层为 CSA 计算。\n"
          f"集群一步露出的 FSDP 通信合计 {EXPOSED*1e3:.1f} ms。反向开始前保留末层 attention、末层 MoE 和输出头的完整 FP16 权重，约 {gb(GATHER+AG_EMB):.2f} GB，放在 24 GB 预留里。优化器时间本次未计入。\n"
@@ -945,7 +979,7 @@ def build():
     s = prs.slides.add_slide(blank)
     chrome(s, 14, f"FSDP 参数预取：参数面 {BW_OUT/1e9:.0f} GB/s 与总线平面 {BW_D2D80/1e9:.0f} GB/s", foot)
     text(s, 0.32, 0.62, 12.7, 0.50,
-         f"参数面按节点间 200 GB/s、效率 70%，有效 {BW_OUT/1e9:.0f} GB/s。总线平面按节点内 D2D 4 TB/s、效率 80%，有效 {BW_D2D80/1e9:.0f} GB/s。梯度 ReduceScatter 和专家归约仍走参数面。同一窗口并发通信均分带宽。这里只改前向、反向的参数预取带宽。",
+         f"参数面按节点间 200 GB/s、效率 70%，有效 {BW_OUT/1e9:.0f} GB/s。总线平面按节点内 D2D 4 TB/s、效率 80%，有效 {BW_D2D80/1e9:.0f} GB/s。梯度同步做层次化：超节点内走 D2D，跨超节点走参数面。同一窗口并发通信均分带宽。这里只改前向、反向的参数预取带宽。",
          12)
     rows = [
         ["项目", "参数面预取", "总线平面预取"],
@@ -962,7 +996,7 @@ def build():
     text(s, 0.32, 5.55, 12.7, 1.30,
          f"总线平面把 MoE 预取从 {AG_MOE/BW_OUT*1e3:.1f} ms 降到 {AG_MOE/BW_D2D80*1e3:.2f} ms。反向窗口的主要时间仍是 MoE 梯度同步 {MOE_SYNC*1e3:.1f} ms。\n"
          f"全保留不重算时，参数预取改走总线平面，MFU 从 {MFU_OPT2*100:.1f}% 提到 {MFU_OPT3*100:.1f}%，增加 {(MFU_OPT3-MFU_OPT2)*100:.1f} 个百分点。\n"
-         "前向在两种平面上都能盖住。总线平面减少的是反向窗口里的预取时间，梯度同步仍按参数面计算。",
+         "前向在两种平面上都能盖住。总线平面减少的是反向窗口里的预取时间。梯度同步里，超节点内一段走 D2D，跨超节点一段走参数面。",
          12)
 
     s = prs.slides.add_slide(blank)
@@ -989,17 +1023,21 @@ def build():
     def exposed_parts(bw_ag):
         ag_on_d2d = bw_ag == BW_D2D80
         bw_d2d = BW_D2D80 if ag_on_d2d or bw_ag == BW_OUT and False else (BW_D2D80 if ag_on_d2d else BW_IN)
-        param = [RS_MOE, AR_INTER_BYTES]
-        d2d = [AR_INTRA_BYTES]
+        bw_d2d = BW_D2D80 if ag_on_d2d else BW_IN
+        sync_d2d = (AR_INTRA_BYTES + RS_SHARE + (RS_MOE - RS_SHARE)) / bw_d2d
+        sync_param = (
+            AR_INTER_BYTES
+            + EXP_GRAD * (DP - 1) / DP
+            + (RS_SHARE / SN) * ((DP - 1) / DP + 2 * ((SN_PER_CP - 1) / SN_PER_CP))
+        ) / BW_OUT
         if ag_on_d2d:
-            d2d.append(AG_MOE)
+            need = sync_d2d + max(sync_param, AG_MOE / bw_d2d)
         else:
-            param.append(AG_MOE)
-        need = max(share_time(param, BW_OUT), share_time(d2d, BW_D2D80 if ag_on_d2d else BW_IN))
+            need = sync_d2d + share_time([sync_param * BW_OUT, AG_MOE], BW_OUT)
         return {
             "HCA 反向窗口": N_HCA * max(0.0, need - 2 * LAST_ATTN_HCA),
             "CSA 反向窗口": N_CSA * max(0.0, need - 2 * LAST_ATTN_CSA),
-            "步尾同步": max(0.0, RS_ATTN_CSA / BW_OUT - T_EMBED_BWD) + RS_EMB / BW_OUT,
+            "步尾同步": max(0.0, ATTN_SYNC_CSA - T_EMBED_BWD) + hier_dense_rs(RS_EMB, BW_IN, BW_OUT),
             "步首汇聚": AG_EMB / bw_ag + max(0.0, AG_ATTN_CSA / bw_ag - T_EMBED_FWD),
         }
 

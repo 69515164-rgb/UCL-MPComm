@@ -233,13 +233,29 @@ def hier_expert_rs(bw_param):
     return EXP_GRAD * (DP - 1) / DP / bw_param
 
 
+def hier_scale_out_bytes(ag_bytes, holders_in_sn):
+    # Per-card parameter-plane bytes: remote shards fetched once per holder group.
+    return ag_bytes * (DP - 1) / DP / holders_in_sn
+
+
 def hier_ag(ag_bytes, holders_in_sn, bw_d2d, bw_param):
     # Cards in one supernode hold the same FSDP shard. Remote shards cross the parameter plane
     # once per holder group, then the full weights broadcast inside the supernode on D2D.
-    remote = ag_bytes * (DP - 1) / DP
-    scale_out = remote / (holders_in_sn * bw_param)
+    scale_out = hier_scale_out_bytes(ag_bytes, holders_in_sn) / bw_param
     scale_up = ag_bytes / bw_d2d
     return scale_out + scale_up
+
+
+def moe_ag_scale_out_bytes():
+    return hier_scale_out_bytes(GATHER_EXP, EXP_PER_SN) + hier_scale_out_bytes(GATHER_SHARE, SN)
+
+
+def sync_param_bytes():
+    return (
+        AR_INTER_BYTES
+        + EXP_GRAD * (DP - 1) / DP
+        + (RS_SHARE / SN) * ((DP - 1) / DP + 2 * ((SN_PER_CP - 1) / SN_PER_CP))
+    )
 
 
 def ag_moe_time(bw_d2d, bw_param):
@@ -379,59 +395,51 @@ AR_INTRA_BYTES = 2 * (EXP_PER_SN - 1) / EXP_PER_SN * EXP_GRAD
 AR_INTER_BYTES = 2 * ((SN_PER_CP - 1) / SN_PER_CP) * EXP_GRAD
 
 
-def share_time(flows, bw):
-    flows = [b for b in flows if b > 0]
-    if not flows:
-        return 0.0
-    return max(flows) / (bw / len(flows))
+def plane_time(byte_flows, bw):
+    # Concurrent flows on one plane split bandwidth. The plane stays busy until every byte crosses,
+    # so the makespan is the sum of bytes divided by the plane bandwidth.
+    return sum(b for b in byte_flows if b > 0) / bw
 
 
 SYNC_D2D = (AR_INTRA_BYTES + RS_MOE) / BW_IN
-SYNC_PARAM = (
-    AR_INTER_BYTES
-    + EXP_GRAD * (DP - 1) / DP
-    + (RS_SHARE / SN) * ((DP - 1) / DP + 2 * ((SN_PER_CP - 1) / SN_PER_CP))
-) / BW_OUT
+SYNC_PARAM = sync_param_bytes() / BW_OUT
 AG_MOE_HIER = ag_moe_time(BW_IN, BW_OUT)
 AG_ATTN_HIER = ag_attn_time(max(AG_ATTN_CSA, AG_ATTN_HCA), BW_IN, BW_OUT)
 AG_EMB_HIER = ag_attn_time(AG_EMB, BW_IN, BW_OUT)
-HCA_BWD_NEED = SYNC_D2D + max(SYNC_PARAM, AG_MOE_HIER)
-CSA_BWD_NEED = HCA_BWD_NEED
-EXPOSE_START = AG_EMB_HIER + max(0.0, ag_attn_time(AG_ATTN_CSA, BW_IN, BW_OUT) - T_EMBED_FWD)
-EXPOSED = EXPOSE_START + EXPOSE_END + EXPOSE_HCA + EXPOSE_CSA + EXPOSE_MOE_BWD
-HCA_BWD_EXPOSE = max(0.0, HCA_BWD_NEED - 2 * LAST_ATTN_HCA)
-CSA_BWD_EXPOSE = max(0.0, CSA_BWD_NEED - 2 * LAST_ATTN_CSA)
-EXPOSE_HCA = N_HCA * HCA_BWD_EXPOSE
-EXPOSE_CSA = N_CSA * CSA_BWD_EXPOSE
-EXPOSED = EXPOSE_START + EXPOSE_END + EXPOSE_HCA + EXPOSE_CSA + EXPOSE_MOE_BWD
 
 
-def fsdp_exposed(bw_ag, bw_param=None, bw_d2d=None, ag_on_d2d=False):
+def fsdp_breakdown(bw_param=None, bw_d2d=None, ag_on_d2d=False):
     bw_param = BW_OUT if bw_param is None else bw_param
     bw_d2d = BW_IN if bw_d2d is None else bw_d2d
     # Hierarchical sync is staged: intra-supernode on D2D, then cross-supernode on the parameter plane.
-    # Parameter-plane prefetch overlaps the cross-supernode stage and splits that plane when concurrent.
-    sync_d2d = (AR_INTRA_BYTES + RS_SHARE + (RS_MOE - RS_SHARE)) / bw_d2d
-    sync_param = (
-        AR_INTER_BYTES
-        + EXP_GRAD * (DP - 1) / DP
-        + (RS_SHARE / SN) * ((DP - 1) / DP + 2 * ((SN_PER_CP - 1) / SN_PER_CP))
-    ) / bw_param
-    # Baseline through optimization 3: prefetch is hierarchical. Scale-out uses the parameter plane,
-    # scale-up broadcast uses D2D. ag_on_d2d keeps the later bus-plane option.
+    # Baseline through optimization 3: prefetch is hierarchical. Scale-out shares the parameter plane
+    # with that cross-supernode sync. Optimization 4 puts the whole prefetch on D2D.
+    sync_d2d = (AR_INTRA_BYTES + RS_MOE) / bw_d2d
+    sync_bytes = sync_param_bytes()
     if ag_on_d2d:
         ag_moe_t = AG_MOE / bw_d2d
         ag_attn_t = max(AG_ATTN_CSA, AG_ATTN_HCA) / bw_d2d
         ag_emb_t = AG_EMB / bw_d2d
-        need = sync_d2d + max(sync_param, ag_moe_t)
+        ag_attn_csa_t = AG_ATTN_CSA / bw_d2d
+        need = sync_d2d + max(sync_bytes / bw_param, ag_moe_t)
     else:
+        so = moe_ag_scale_out_bytes()
+        broadcast = AG_MOE / bw_d2d
+        param_stage = plane_time([sync_bytes, so], bw_param)
+        # The short scale-out finishes first under equal share, then D2D broadcast can overlap
+        # the remaining parameter-plane sync.
+        so_done = (2 * so / bw_param) if so < sync_bytes else param_stage
         ag_moe_t = ag_moe_time(bw_d2d, bw_param)
         ag_attn_t = ag_attn_time(max(AG_ATTN_CSA, AG_ATTN_HCA), bw_d2d, bw_param)
         ag_emb_t = ag_attn_time(AG_EMB, bw_d2d, bw_param)
-        need = sync_d2d + max(sync_param, ag_moe_t)
+        ag_attn_csa_t = ag_attn_time(AG_ATTN_CSA, bw_d2d, bw_param)
+        need = sync_d2d + max(param_stage, so_done + broadcast)
     hca_ex = max(0.0, need - 2 * LAST_ATTN_HCA)
     csa_ex = max(0.0, need - 2 * LAST_ATTN_CSA)
-    attn_sync = max(ATTN_SYNC_CSA, ATTN_SYNC_HCA)
+    attn_sync = max(
+        hier_dense_rs(RS_ATTN_CSA, bw_d2d, bw_param),
+        hier_dense_rs(RS_ATTN_HCA, bw_d2d, bw_param),
+    )
     moe_need = max(attn_sync, ag_attn_t)
     moe_ex = max(0.0, moe_need - 2 * LAST_MOE)
     fwd_ex = (
@@ -439,10 +447,40 @@ def fsdp_exposed(bw_ag, bw_param=None, bw_d2d=None, ag_on_d2d=False):
         + N_HCA * max(0.0, ag_moe_t - LAST_ATTN_HCA)
         + L * max(0.0, ag_attn_t - LAST_MOE)
     )
-    ag_attn_csa_t = AG_ATTN_CSA / bw_d2d if ag_on_d2d else ag_attn_time(AG_ATTN_CSA, bw_d2d, bw_param)
     start = ag_emb_t + max(0.0, ag_attn_csa_t - T_EMBED_FWD)
     end = max(0.0, hier_dense_rs(RS_ATTN_CSA, bw_d2d, bw_param) - T_EMBED_BWD) + hier_dense_rs(RS_EMB, bw_d2d, bw_param)
-    return start + end + N_HCA * hca_ex + N_CSA * csa_ex + L * moe_ex + fwd_ex
+    parts = {
+        "HCA 反向窗口": N_HCA * hca_ex,
+        "CSA 反向窗口": N_CSA * csa_ex,
+        "MoE 反向窗口": L * moe_ex,
+        "前向露出": fwd_ex,
+        "步尾同步": end,
+        "步首汇聚": start,
+    }
+    return {
+        "need": need,
+        "parts": parts,
+        "exposed": sum(parts.values()),
+        "ag_moe_t": ag_moe_t,
+        "ag_attn_t": ag_attn_t,
+    }
+
+
+def fsdp_exposed(bw_ag, bw_param=None, bw_d2d=None, ag_on_d2d=False):
+    return fsdp_breakdown(bw_param, bw_d2d, ag_on_d2d)["exposed"]
+
+
+BASE_WIN = fsdp_breakdown(BW_OUT, BW_IN, False)
+HCA_BWD_NEED = BASE_WIN["need"]
+CSA_BWD_NEED = HCA_BWD_NEED
+HCA_BWD_EXPOSE = BASE_WIN["parts"]["HCA 反向窗口"] / N_HCA
+CSA_BWD_EXPOSE = BASE_WIN["parts"]["CSA 反向窗口"] / N_CSA
+EXPOSE_HCA = BASE_WIN["parts"]["HCA 反向窗口"]
+EXPOSE_CSA = BASE_WIN["parts"]["CSA 反向窗口"]
+EXPOSE_START = BASE_WIN["parts"]["步首汇聚"]
+EXPOSE_END = BASE_WIN["parts"]["步尾同步"]
+MOE_BWD_EXPOSE = BASE_WIN["parts"]["MoE 反向窗口"] / L
+EXPOSED = BASE_WIN["exposed"]
 
 
 def mfu_with(exposed, extra):
@@ -453,6 +491,11 @@ def mfu_with(exposed, extra):
 EXPOSED_PARAM = fsdp_exposed(BW_OUT, BW_OUT, BW_IN, False)
 EXPOSED_CACHE = fsdp_exposed(BW_OUT, BW_OUT, BW_D2D80, False)
 EXPOSED_BUS = fsdp_exposed(BW_D2D80, BW_OUT, BW_D2D80, True)
+# Slides 8, 11 and 12 still read the early full-retain step. Refresh it from the same window model.
+EXPOSED = EXPOSED_PARAM
+STEP_ALL, MFU_ALL = mfu_with(EXPOSED, 0.0)
+STEP_SEL, MFU_SEL = mfu_with(EXPOSED, TIME_SEL)
+STEP_FULL, MFU_FULL = mfu_with(EXPOSED, TIME_FULL)
 STEP_BASE, MFU_BASE = mfu_with(EXPOSED_PARAM, TIME_FULL)
 STEP_OPT1, MFU_OPT1 = mfu_with(EXPOSED_PARAM, TIME_H2D)
 STEP_OPT2, MFU_OPT2 = mfu_with(EXPOSED_CACHE, 0.0)
@@ -460,6 +503,7 @@ STEP_POOL, MFU_POOL = mfu_with(EXPOSED_PARAM, TIME_H2D)
 STEP_OPT3, MFU_OPT3 = mfu_with(EXPOSED_BUS, 0.0)
 STEP_BUS_SEL, MFU_BUS_SEL = mfu_with(EXPOSED_BUS, TIME_SEL)
 STEP_BUS_FULL, MFU_BUS_FULL = mfu_with(EXPOSED_BUS, TIME_FULL)
+STEP_CACHE_FULL, MFU_CACHE_FULL = mfu_with(EXPOSED_CACHE, TIME_FULL)
 BW_CM = BW_PARAM_RAW * 0.95
 
 
@@ -904,7 +948,7 @@ def build():
     table(s, 0.22, 2.24, 12.88, 2.55, rows, [2.35, 3.55, 4.55, 2.43], 10)
     text(s, 0.28, 4.90, 12.75, 1.95,
          f"基线到优化 3 的参数预取按层次化计算：跨超节点取远端分片，超节点内走 D2D 广播。MoE 汇聚 {AG_MOE_HIER*1e3:.2f} ms，不再按整段 {AG_MOE/BW_OUT*1e3:.1f} ms 走参数面。\n"
-         f"MoE 反向同步同样层次化，合计 {MOE_SYNC*1e3:.1f} ms；与预取合计 {HCA_BWD_NEED*1e3:.1f} ms。HCA attention 反向 {2*LAST_ATTN_HCA*1e3:.1f} ms，31 层露出 {EXPOSE_HCA*1e3:.1f} ms。CSA 反向 {2*LAST_ATTN_CSA*1e3:.1f} ms，30 层露出 {EXPOSE_CSA*1e3:.1f} ms。\n"
+         f"MoE 反向同步同样层次化，合计 {MOE_SYNC*1e3:.1f} ms。反向窗口里，跨超节点同步和层次化预取的参数面一段并发均分，合计 {HCA_BWD_NEED*1e3:.1f} ms。HCA attention 反向 {2*LAST_ATTN_HCA*1e3:.1f} ms，31 层露出 {EXPOSE_HCA*1e3:.1f} ms。CSA 反向 {2*LAST_ATTN_CSA*1e3:.1f} ms，30 层露出 {EXPOSE_CSA*1e3:.1f} ms。\n"
          f"步首露出 {EXPOSE_START*1e3:.1f} ms，步尾露出 {EXPOSE_END*1e3:.1f} ms。集群一步露出的 FSDP 通信合计 {EXPOSED*1e3:.1f} ms。末层完整权重约 {gb(GATHER+AG_EMB):.2f} GB，放在 24 GB 预留里。\n"
          f"前端卡跨超节点 CP 压缩 KV 汇集约 {CP_BYTES/BW_OUT*1e3:.1f} ms，CSA 前向只有 {EARLY['t_csa']*1e3:.1f} ms，仍然露在该卡上，不决定集群一步。",
          11)
@@ -1009,19 +1053,19 @@ def build():
     rows = [
         ["项目", "层次化预取", "总线平面预取"],
         ["有效带宽", f"{BW_OUT/1e9:.0f} GB/s", f"{BW_D2D80/1e9:.0f} GB/s"],
-        ["MoE 参数汇聚", f"{gb(AG_MOE):.2f} GB，层次化 {AG_MOE_HIER*1e3:.2f} ms", f"{gb(AG_MOE):.2f} GB，{AG_MOE/BW_D2D80*1e3:.2f} ms"],
-        ["CSA attention 汇聚", f"{gb(AG_ATTN_CSA):.2f} GB，层次化 {ag_attn_time(AG_ATTN_CSA, BW_IN, BW_OUT)*1e3:.2f} ms", f"{gb(AG_ATTN_CSA):.2f} GB，{AG_ATTN_CSA/BW_D2D80*1e3:.2f} ms"],
+        ["MoE 参数汇聚", f"{gb(AG_MOE):.2f} GB，层次化 {ag_moe_time(BW_D2D80, BW_OUT)*1e3:.2f} ms", f"{gb(AG_MOE):.2f} GB，{AG_MOE/BW_D2D80*1e3:.2f} ms"],
+        ["CSA attention 汇聚", f"{gb(AG_ATTN_CSA):.2f} GB，层次化 {ag_attn_time(AG_ATTN_CSA, BW_D2D80, BW_OUT)*1e3:.2f} ms", f"{gb(AG_ATTN_CSA):.2f} GB，{AG_ATTN_CSA/BW_D2D80*1e3:.2f} ms"],
         ["末段卡前向", "MoE 汇聚可被 HCA attention 盖住", "汇聚不到 1 ms，前向可盖住"],
-        ["反向 attention 窗口", "CSA、HCA 都盖不住 MoE 同步加预取", "预取缩短，同步时间仍在"],
-        ["一步露出的 FSDP 通信", f"{EXPOSED_PARAM*1e3:.0f} ms", f"{EXPOSED_BUS*1e3:.0f} ms"],
+        ["反向 attention 窗口", "同步与预取的参数面一段并发均分", "预取改走 D2D，参数面只剩同步"],
+        ["一步露出的 FSDP 通信", f"{EXPOSED_CACHE*1e3:.0f} ms", f"{EXPOSED_BUS*1e3:.0f} ms"],
         ["全保留不重算 MFU", f"{MFU_OPT2*100:.1f}%", f"{MFU_OPT3*100:.1f}%"],
-        ["全部重计算 MFU", f"{MFU_BASE*100:.1f}%", f"{MFU_BUS_FULL*100:.1f}%"],
+        ["全部重计算 MFU", f"{MFU_CACHE_FULL*100:.1f}%", f"{MFU_BUS_FULL*100:.1f}%"],
     ]
     table(s, 0.28, 1.22, 12.75, 4.15, rows, [3.3, 4.7, 4.75], 11)
     text(s, 0.32, 5.55, 12.7, 1.30,
-         f"基线到优化 3 的参数预取已经层次化，MoE 汇聚 {AG_MOE_HIER*1e3:.2f} ms。总线平面把整段预取放到 D2D，MoE 汇聚 {AG_MOE/BW_D2D80*1e3:.2f} ms。反向窗口的主要时间仍是 MoE 梯度同步 {MOE_SYNC*1e3:.1f} ms。\n"
-         f"全保留不重算时，参数预取改走总线平面，MFU 从 {MFU_OPT2*100:.1f}% 提到 {MFU_OPT3*100:.1f}%，增加 {(MFU_OPT3-MFU_OPT2)*100:.1f} 个百分点。\n"
-         "前向在两种平面上都能盖住。总线平面减少的是反向窗口里的预取时间。梯度同步里，超节点内一段走 D2D，跨超节点一段走参数面。",
+         f"层次化预取的 MoE 汇聚 {ag_moe_time(BW_D2D80, BW_OUT)*1e3:.2f} ms，其中参数面只取远端分片 {moe_ag_scale_out_bytes()/1e9:.2f} GB。总线平面把整段预取放到 D2D，MoE 汇聚 {AG_MOE/BW_D2D80*1e3:.2f} ms。\n"
+         f"全保留不重算时，反向窗口按 D2D 80% 计。层次化路径上，参数面同步 {sync_param_bytes()/BW_OUT*1e3:.1f} ms 与远端分片并发均分，一步露出 {EXPOSED_CACHE*1e3:.0f} ms，MFU {MFU_OPT2*100:.1f}%。改走总线平面后，参数面不再和预取均分，露出 {EXPOSED_BUS*1e3:.0f} ms，MFU {MFU_OPT3*100:.1f}%，增加 {(MFU_OPT3-MFU_OPT2)*100:.1f} 个百分点。\n"
+         "前向在两种平面上都能盖住。总线平面减少的是反向窗口里参数面的并发占用。梯度同步里，超节点内一段走 D2D，跨超节点一段走参数面。",
          12)
 
     s = prs.slides.add_slide(blank)
@@ -1045,38 +1089,16 @@ def build():
          f"优化 6：参数面 200 GB/s × 95% = {BW_CM/1e9:.0f} GB/s，同步 {SYNC_190:.2f} s。从基线 {MFU_BASE*100:.1f}% 到 {MFU_OPT5*100:.1f}%，增加 {(MFU_OPT5-MFU_BASE)*100:.1f} 个百分点。",
          11)
 
-    def exposed_parts(bw_ag):
-        ag_on_d2d = bw_ag == BW_D2D80
-        bw_d2d = BW_D2D80 if ag_on_d2d or bw_ag == BW_OUT and False else (BW_D2D80 if ag_on_d2d else BW_IN)
-        bw_d2d = BW_D2D80 if ag_on_d2d else BW_IN
-        sync_d2d = (AR_INTRA_BYTES + RS_SHARE + (RS_MOE - RS_SHARE)) / bw_d2d
-        sync_param = (
-            AR_INTER_BYTES
-            + EXP_GRAD * (DP - 1) / DP
-            + (RS_SHARE / SN) * ((DP - 1) / DP + 2 * ((SN_PER_CP - 1) / SN_PER_CP))
-        ) / BW_OUT
-        if ag_on_d2d:
-            need = sync_d2d + max(sync_param, AG_MOE / bw_d2d)
-        else:
-            need = sync_d2d + share_time([sync_param * BW_OUT, AG_MOE], BW_OUT)
-        return {
-            "HCA 反向窗口": N_HCA * max(0.0, need - 2 * LAST_ATTN_HCA),
-            "CSA 反向窗口": N_CSA * max(0.0, need - 2 * LAST_ATTN_CSA),
-            "步尾同步": max(0.0, ATTN_SYNC_CSA - T_EMBED_BWD) + hier_dense_rs(RS_EMB, BW_IN, BW_OUT),
-            "步首汇聚": (
-                (AG_EMB / bw_ag + max(0.0, AG_ATTN_CSA / bw_ag - T_EMBED_FWD))
-                if ag_on_d2d
-                else (AG_EMB_HIER + max(0.0, ag_attn_time(AG_ATTN_CSA, BW_IN, BW_OUT) - T_EMBED_FWD))
-            ),
-        }
+    def exposed_parts(bw_d2d, ag_on_d2d):
+        return fsdp_breakdown(BW_OUT, bw_d2d, ag_on_d2d)["parts"]
 
     start_bus = AG_EMB / BW_D2D80 + max(0.0, AG_ATTN_CSA / BW_D2D80 - T_EMBED_FWD)
     stages = [
-        ("基线", STEP_BASE, exposed_parts(BW_OUT)),
-        ("优化1", STEP_OPT1, exposed_parts(BW_OUT)),
-        ("优化2", STEP_OPT2, exposed_parts(BW_OUT)),
-        ("优化3", STEP_POOL, exposed_parts(BW_OUT)),
-        ("优化4", STEP_OPT3, exposed_parts(BW_D2D80)),
+        ("基线", STEP_BASE, exposed_parts(BW_IN, False)),
+        ("优化1", STEP_OPT1, exposed_parts(BW_IN, False)),
+        ("优化2", STEP_OPT2, exposed_parts(BW_D2D80, False)),
+        ("优化3", STEP_POOL, exposed_parts(BW_IN, False)),
+        ("优化4", STEP_OPT3, exposed_parts(BW_D2D80, True)),
         ("优化5", STEP_OPT4, {"同步尾部": TAIL_OPT4, "步首汇聚": start_bus}),
         ("优化6", STEP_OPT5, {"步首汇聚": start_bus}),
     ]

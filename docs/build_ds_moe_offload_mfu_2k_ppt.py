@@ -666,6 +666,7 @@ def stage_step(exposed, extra, bw_d2d, ag_on_d2d=False, recompute="none"):
 
 
 BW_CM = BW_PARAM_RAW * 0.95
+BW_PARAM_HALF = BW_PARAM_RAW * 0.50
 FWD_COMM_BASE, BWD_COMM_BASE, EP_BASE, CP_CSA_BASE, CP_HCA_BASE, EP_FWD_BASE = cp_ep_comm(
     BW_IN, BW_OUT, False, HCA_BWD_EXPOSE, CSA_BWD_EXPOSE
 )
@@ -713,11 +714,11 @@ def pipe_step(bw_param, bw_d2d=None):
     bw_d2d = BW_D2D80 if bw_d2d is None else bw_d2d
     sync, ar = grad_sync_time(bw_param, bw_d2d)
     start = AG_EMB / bw_d2d + max(0.0, AG_ATTN_CSA / bw_d2d - T_EMBED_FWD)
-    fwd_comm, _, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, BW_OUT, True)
+    fwd_comm, _, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, bw_param, True)
     # Opt 5 keeps gradient sync in flight across backward, so CP/EP share both planes with it.
-    _, bwd_comm, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, BW_OUT, True, share_bwd=True)
+    _, bwd_comm, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, bw_param, True, share_bwd=True)
     bwd_wall = BWD_COMPUTE + bwd_comm
-    traffic = bwd_cp_ep_traffic(BW_CACHE_SHARE, BW_OUT) + bwd_ag_time(BW_CACHE_SHARE, BW_OUT, True)
+    traffic = bwd_cp_ep_traffic(BW_CACHE_SHARE, bw_param) + bwd_ag_time(BW_CACHE_SHARE, bw_param, True)
     # Equal share: sync finishes after its own bytes, backward CP/EP, and backward AllGather.
     tail = max(0.0, sync + traffic - bwd_wall)
     step = FWD_COMPUTE + fwd_comm + bwd_wall + tail + start
@@ -729,10 +730,19 @@ SYNC_160, AR_160 = grad_sync_time(BW_OUT, BW_CACHE_FSDP)
 SYNC_190, AR_190 = grad_sync_time(BW_CM, BW_CACHE_FSDP)
 STEP_OPT4, MFU_OPT4, _, _, TAIL_OPT4 = pipe_step(BW_OUT, BW_CACHE_FSDP)
 STEP_OPT5, MFU_OPT5, _, _, TAIL_OPT5 = pipe_step(BW_CM, BW_CACHE_FSDP)
+SYNC_HALF, AR_HALF = grad_sync_time(BW_PARAM_HALF, BW_CACHE_FSDP)
+STEP_OPT7, MFU_OPT7, _, _, TAIL_OPT7 = pipe_step(BW_PARAM_HALF, BW_CACHE_FSDP)
 _, BWD_COMM_OPT5, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, BW_OUT, True, share_bwd=True)
+_, BWD_COMM_OPT6, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, BW_CM, True, share_bwd=True)
+_, BWD_COMM_OPT7, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, BW_PARAM_HALF, True, share_bwd=True)
+FWD_COMM_OPT6, _, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, BW_CM, True)
+FWD_COMM_OPT7, _, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, BW_PARAM_HALF, True)
 SYNC_TRAFFIC_OPT5 = bwd_cp_ep_traffic(BW_CACHE_SHARE, BW_OUT) + bwd_ag_time(BW_CACHE_SHARE, BW_OUT, True)
+SYNC_TRAFFIC_OPT6 = bwd_cp_ep_traffic(BW_CACHE_SHARE, BW_CM) + bwd_ag_time(BW_CACHE_SHARE, BW_CM, True)
+SYNC_TRAFFIC_OPT7 = bwd_cp_ep_traffic(BW_CACHE_SHARE, BW_PARAM_HALF) + bwd_ag_time(BW_CACHE_SHARE, BW_PARAM_HALF, True)
 SYNC_DONE_OPT5 = SYNC_160 + SYNC_TRAFFIC_OPT5
-SYNC_DONE_OPT6 = SYNC_190 + SYNC_TRAFFIC_OPT5
+SYNC_DONE_OPT6 = SYNC_190 + SYNC_TRAFFIC_OPT6
+SYNC_DONE_OPT7 = SYNC_HALF + SYNC_TRAFFIC_OPT7
 
 
 def rgb(value):
@@ -1284,14 +1294,16 @@ def build():
         ["优化 4", f"FSDP 参数预取改走 D2D，并发均分后 {BW_CACHE_FSDP/1e9:.0f} GB/s", f"{STEP_OPT3:.2f} s", f"{MFU_OPT3*100:.1f}%", f"+{(MFU_OPT3-MFU_POOL)*100:.1f}"],
         ["优化 5", "用后续层反向计算掩盖梯度同步", f"{STEP_OPT4:.2f} s", f"{MFU_OPT4*100:.1f}%", f"+{(MFU_OPT4-MFU_OPT3)*100:.1f}"],
         ["优化 6", "参数面梯度同步按 200 GB/s × 95%", f"{STEP_OPT5:.2f} s", f"{MFU_OPT5*100:.1f}%", f"+{(MFU_OPT5-MFU_OPT4)*100:.1f}"],
+        ["优化 7", "在优化 6 上把参数面降为 200 GB/s × 50%", f"{STEP_OPT7:.2f} s", f"{MFU_OPT7*100:.1f}%", f"{(MFU_OPT7-MFU_OPT5)*100:+.1f}"],
     ]
-    table(s, 0.22, 0.64, 12.88, 3.55, rows, [1.25, 6.55, 1.55, 1.45, 2.08], 9)
-    text(s, 0.32, 4.28, 12.7, 2.55,
+    table(s, 0.22, 0.58, 12.88, 3.42, rows, [1.25, 6.55, 1.55, 1.45, 2.08], 8)
+    text(s, 0.32, 4.06, 12.7, 2.85,
          f"基线：参数面 200 GB/s × 70% = {BW_OUT/1e9:.0f} GB/s，D2D 3600 GB/s × 70% = {BW_IN/1e9:.0f} GB/s。同一窗口内并发通信均分该平面带宽。一步时间计入末段卡露出的 EP 和 CP：CP 在上一层 MoE 预取，EP 按 2 段与计算重叠。\n"
          f"优化 2：cache 路径并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s，高于 HCA 分数峰值 {PEAK_HCA/1e9:.0f} GB/s，激活全保留。\n"
          f"优化 3：内存池 3600 GB/s / 8 × 70% = {BW_POOL/1e9:.0f} GB/s，并发均分后 {BW_POOL_SHARE/1e9:.0f} GB/s，低于 HCA 分数和 MoE 中间量峰值，这两项重算。集合通信侧 D2D 均分后 {BW_POOL_FSDP/1e9:.0f} GB/s。\n"
          f"优化 5：梯度同步铺在整段反向里。同步独占带宽时间 {SYNC_160:.2f} s，反向 CP/EP 加反向参数汇聚的链路占用 {SYNC_TRAFFIC_OPT5:.2f} s，争抢后同步完成 {SYNC_DONE_OPT5:.2f} s。反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT5:.2f} s，尾部 {TAIL_OPT4*1e3:.0f} ms。反向 CP/EP 露出按均分带宽计，为 {BWD_COMM_OPT5*1e3:.0f} ms。\n"
-         f"优化 6：参数面 200 GB/s × 95% = {BW_CM/1e9:.0f} GB/s，同步独占时间 {SYNC_190:.2f} s，加上反向链路占用后完成 {SYNC_DONE_OPT6:.2f} s，仍短于反向墙钟，一步时间和 MFU 与优化 5 相同。从基线 {MFU_BASE*100:.1f}% 到 {MFU_OPT5*100:.1f}%，增加 {(MFU_OPT5-MFU_BASE)*100:.1f} 个百分点。",
+         f"优化 6：参数面 200 GB/s × 95% = {BW_CM/1e9:.0f} GB/s，同步独占时间 {SYNC_190:.2f} s，加上反向链路占用后完成 {SYNC_DONE_OPT6:.2f} s，反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT6:.2f} s，尾部 {TAIL_OPT5*1e3:.0f} ms。\n"
+         f"优化 7：参数面 200 GB/s × 50% = {BW_PARAM_HALF/1e9:.0f} GB/s。同步独占 {SYNC_HALF:.2f} s，加上反向链路 {SYNC_TRAFFIC_OPT7:.2f} s 后完成 {SYNC_DONE_OPT7:.2f} s，反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT7:.2f} s，尾部 {TAIL_OPT7*1e3:.0f} ms。MFU {MFU_OPT7*100:.1f}%，相对优化 6 变化 {(MFU_OPT7-MFU_OPT5)*100:+.1f} 个百分点。",
          11)
 
     def exposed_parts(bw_d2d, ag_on_d2d):
@@ -1318,7 +1330,8 @@ def build():
         ("优化3", STEP_POOL, with_recompute(with_cp_ep(exposed_parts(BW_POOL_FSDP, False), FWD_COMM_POOL, BWD_COMM_POOL), RECOMP_POOL)),
         ("优化4", STEP_OPT3, with_cp_ep(exposed_parts(BW_CACHE_FSDP, True), FWD_COMM_BUS, BWD_COMM_BUS)),
         ("优化5", STEP_OPT4, {"前向 CP/EP": FWD_COMM_BUS, "反向 CP/EP": BWD_COMM_OPT5, "同步尾部": TAIL_OPT4, "步首汇聚": start_bus}),
-        ("优化6", STEP_OPT5, {"前向 CP/EP": FWD_COMM_BUS, "反向 CP/EP": BWD_COMM_OPT5, "同步尾部": TAIL_OPT5, "步首汇聚": start_bus}),
+        ("优化6", STEP_OPT5, {"前向 CP/EP": FWD_COMM_OPT6, "反向 CP/EP": BWD_COMM_OPT6, "同步尾部": TAIL_OPT5, "步首汇聚": start_bus}),
+        ("优化7", STEP_OPT7, {"前向 CP/EP": FWD_COMM_OPT7, "反向 CP/EP": BWD_COMM_OPT7, "同步尾部": TAIL_OPT7, "步首汇聚": start_bus}),
     ]
 
     s = prs.slides.add_slide(blank)
@@ -1328,7 +1341,7 @@ def build():
         exposed = sum(parts.values())
         mfu = MODEL / (PEAK * step)
         rows.append([name, f"{step:.2f} s", f"{exposed*1e3:.0f} ms", f"{exposed/step*100:.1f}%", f"{mfu*100:.1f}%"])
-    table(s, 0.22, 0.56, 12.88, 1.72, rows, [1.8, 2.4, 3.2, 2.6, 2.88], 8)
+    table(s, 0.22, 0.56, 12.88, 1.88, rows, [1.8, 2.4, 3.2, 2.6, 2.88], 8)
     how = [
         ["这一项", "怎么算", "基线"],
         ["HCA 反向未盖住", f"窗口 {2*LAST_ATTN_HCA*1e3:.1f} ms，同步加预取 {HCA_BWD_NEED*1e3:.1f} ms，差额乘 31 层", f"{EXPOSE_HCA*1e3:.0f} ms"],
@@ -1339,8 +1352,9 @@ def build():
         ["反向 CP/EP", "每层 EP 首尾两段；attention 窗口溢出期间与梯度同步均分带宽；第 1 层 CP 超出嵌入反向的部分", f"{BWD_COMM_BASE*1e3:.0f} ms"],
         ["重计算再通信", "全重计算再做一遍前向 CP/EP；只重算 MoE 时再做一遍前向 EP", f"{RECOMP_BASE*1e3:.0f} ms"],
         ["优化 5 同步尾部", f"同步独占 {SYNC_160:.2f} s + 反向 CP/EP 和参数汇聚 {SYNC_TRAFFIC_OPT5:.2f} s = {SYNC_DONE_OPT5:.2f} s，反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT5:.2f} s，超出部分", f"{TAIL_OPT4*1e3:.0f} ms"],
+        ["优化 7 同步尾部", f"参数面 100 GB/s。同步独占 {SYNC_HALF:.2f} s + 反向链路 {SYNC_TRAFFIC_OPT7:.2f} s = {SYNC_DONE_OPT7:.2f} s，反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT7:.2f} s，超出部分", f"{TAIL_OPT7*1e3:.0f} ms"],
     ]
-    table(s, 0.18, 2.32, 12.96, 2.28, how, [2.15, 8.55, 2.26], 8)
+    table(s, 0.18, 2.48, 12.96, 2.18, how, [2.15, 8.55, 2.26], 8)
 
     def ms(parts, *keys):
         return sum(parts.get(key, 0.0) for key in keys) * 1e3
@@ -1362,7 +1376,7 @@ def build():
             f"{ms(parts, '同步尾部'):.0f}",
             f"{total:.0f}",
         ])
-    table(s, 0.12, 4.66, 13.08, 2.28, detail, [1.05, 1.35, 1.35, 1.15, 1.20, 1.05, 1.05, 1.20, 1.05, 1.63], 8)
+    table(s, 0.12, 4.72, 13.08, 2.22, detail, [1.05, 1.35, 1.35, 1.15, 1.20, 1.05, 1.05, 1.20, 1.05, 1.63], 7)
 
     s = prs.slides.add_slide(blank)
     chrome(s, 17, f"峰值反向之后，FSDP 训练状态留 {gb(FSDP_STATE_CAP):.2f} GB，专家分片预留 {gb(EXPERT_FSDP_RESERVE):.2f} GB", foot)
@@ -1404,6 +1418,7 @@ def build():
     print(f"BWD moe need {MOE_BWD_NEED_HCA*1e3:.1f} window {2*LAST_MOE*1e3:.1f} hca need {HCA_BWD_NEED*1e3:.1f} window {2*LAST_ATTN_HCA*1e3:.1f}")
     print(f"OPT4 step {STEP_OPT4:.3f} MFU {MFU_OPT4*100:.2f} sync {SYNC_160:.3f} tail {TAIL_OPT4*1e3:.1f}")
     print(f"OPT5 step {STEP_OPT5:.3f} MFU {MFU_OPT5*100:.2f} sync {SYNC_190:.3f} tail {TAIL_OPT5*1e3:.1f}")
+    print(f"OPT7 step {STEP_OPT7:.3f} MFU {MFU_OPT7*100:.2f} sync {SYNC_HALF:.3f} tail {TAIL_OPT7*1e3:.1f} done {SYNC_DONE_OPT7:.3f}")
     print(f"CP_EP fwd {FWD_COMM_BASE*1e3:.1f} bwd {BWD_COMM_BASE*1e3:.1f} ep {EP_BASE*1e3:.2f} ep_fwd {EP_FWD_BASE*1e3:.1f} csa {CP_CSA_BASE*1e3:.2f} hca {CP_HCA_BASE*1e3:.2f}")
     print(f"CACHE cp_ep {FWD_COMM_CACHE*1e3:.1f}+{BWD_COMM_CACHE*1e3:.1f} BUS {FWD_COMM_BUS*1e3:.1f}+{BWD_COMM_BUS*1e3:.1f} POOL {FWD_COMM_POOL*1e3:.1f}+{BWD_COMM_POOL*1e3:.1f}")
     print(f"HBM_PEAK {gb(HBM_PEAK):.2f} STATE_CAP {gb(FSDP_STATE_CAP):.2f} EXPERT_RESERVE {gb(EXPERT_FSDP_RESERVE):.2f} STATE32 {gb(FSDP_STATE_32):.2f}")

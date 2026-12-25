@@ -1258,20 +1258,30 @@ def build():
         exposed = sum(parts.values())
         mfu = MODEL / (PEAK * step)
         rows.append([name, f"{step:.2f} s", f"{exposed*1e3:.0f} ms", f"{exposed/step*100:.1f}%", f"{mfu*100:.1f}%"])
-    table(s, 0.22, 0.58, 12.88, 2.28, rows, [1.8, 2.4, 3.2, 2.6, 2.88], 8)
-    text(s, 0.28, 2.90, 12.7, 0.22,
-         "饼图是该档不可掩盖通信的构成。基线、优化 1 和优化 3 含重计算通信。优化 5 和优化 6 的梯度同步尾部为 0。",
+    table(s, 0.22, 0.58, 12.88, 2.20, rows, [1.8, 2.4, 3.2, 2.6, 2.88], 9)
+    text(s, 0.28, 2.84, 12.75, 0.78,
+         f"HCA 反向未盖住：末段卡 HCA attention 反向只有 {2*LAST_ATTN_HCA*1e3:.1f} ms。这段时间要做 MoE 梯度同步，并预取上一层 MoE 参数；基线需要 {HCA_BWD_NEED*1e3:.1f} ms，每层露出 {HCA_BWD_EXPOSE*1e3:.1f} ms，31 层合计 {EXPOSE_HCA*1e3:.0f} ms。\n"
+         f"CSA 反向未盖住：CSA attention 反向 {2*LAST_ATTN_CSA*1e3:.1f} ms，基线每层露出 {CSA_BWD_EXPOSE*1e3:.1f} ms，30 层合计 {EXPOSE_CSA*1e3:.0f} ms。MoE 反向 {2*LAST_MOE*1e3:.1f} ms，这段 FSDP 通信可以盖住。优化 5 起，梯度同步改到后续层反向计算里完成。",
          11)
-    for i, (name, step, parts) in enumerate(stages):
-        col, row = i % 4, i // 4
-        x = 0.12 + col * 3.30
-        y = 3.14 + row * 1.92
-        exposed = sum(parts.values())
-        text(s, x, y, 3.15, 0.18, f"{name} 占一步 {exposed/step*100:.1f}%", 10, True, NAVY, PP_ALIGN.CENTER)
-        labels = [k for k, v in parts.items() if v > 0]
-        values = [v for v in parts.values() if v > 0]
-        if labels:
-            pie(s, x, y + 0.16, 3.15, 1.72, labels, values, legend=True)
+
+    def ms(parts, *keys):
+        return sum(parts.get(key, 0.0) for key in keys) * 1e3
+
+    detail = [["阶段", "HCA 反向\n未盖住", "CSA 反向\n未盖住", "步首\n参数汇聚", "步尾\n梯度同步", "CP/EP\n露出", "重计算\n再通信", "同步\n尾部", "合计"]]
+    for name, step, parts in stages:
+        total = sum(parts.values()) * 1e3
+        detail.append([
+            name,
+            f"{ms(parts, 'HCA 反向窗口'):.0f}",
+            f"{ms(parts, 'CSA 反向窗口'):.0f}",
+            f"{ms(parts, '步首汇聚'):.0f}",
+            f"{ms(parts, '步尾同步'):.0f}",
+            f"{ms(parts, 'CP/EP 通信'):.0f}",
+            f"{ms(parts, '重计算通信'):.0f}",
+            f"{ms(parts, '同步尾部'):.0f}",
+            f"{total:.0f}",
+        ])
+    table(s, 0.18, 3.68, 12.96, 3.20, detail, [1.15, 1.55, 1.55, 1.35, 1.35, 1.25, 1.35, 1.15, 1.26], 9)
 
     s = prs.slides.add_slide(blank)
     chrome(s, 17, f"峰值反向之后，FSDP 训练状态留 {gb(FSDP_STATE_CAP):.2f} GB，专家分片预留 {gb(EXPERT_FSDP_RESERVE):.2f} GB", foot)

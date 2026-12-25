@@ -743,6 +743,13 @@ SYNC_TRAFFIC_OPT7 = bwd_cp_ep_traffic(BW_CACHE_SHARE, BW_PARAM_HALF) + bwd_ag_ti
 SYNC_DONE_OPT5 = SYNC_160 + SYNC_TRAFFIC_OPT5
 SYNC_DONE_OPT6 = SYNC_190 + SYNC_TRAFFIC_OPT6
 SYNC_DONE_OPT7 = SYNC_HALF + SYNC_TRAFFIC_OPT7
+TRAIN_TOKENS = 534e12
+TOKENS_PER_STEP = DP * S
+TRAIN_STEPS = TRAIN_TOKENS / TOKENS_PER_STEP
+
+
+def train_days(step):
+    return TRAIN_STEPS * step / 86400
 
 
 def rgb(value):
@@ -1286,24 +1293,25 @@ def build():
     s = prs.slides.add_slide(blank)
     chrome(s, 15, "优化叠加：重计算、卸载、预取和梯度同步", foot)
     rows = [
-        ["阶段", "做法", "一步时间", "MFU", "相对上一档"],
-        ["基线", f"全部重计算，参数面和 D2D 效率 70%，并发均分", f"{STEP_BASE:.2f} s", f"{MFU_BASE*100:.1f}%", "—"],
-        ["优化 1", "H2D 160 GB/s，只重算超带宽的激活", f"{STEP_OPT1:.2f} s", f"{MFU_OPT1*100:.1f}%", f"+{(MFU_OPT1-MFU_BASE)*100:.1f}"],
-        ["优化 2", f"在网 cache + L1.5，D2D 效率 80%，并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s", f"{STEP_OPT2:.2f} s", f"{MFU_OPT2*100:.1f}%", f"+{(MFU_OPT2-MFU_OPT1)*100:.1f}"],
-        ["优化 3", f"激活卸载到内存池，带宽 D2D/8、效率 70%，并发均分后 {BW_POOL_SHARE/1e9:.0f} GB/s", f"{STEP_POOL:.2f} s", f"{MFU_POOL*100:.1f}%", f"{(MFU_POOL-MFU_OPT2)*100:+.1f}"],
-        ["优化 4", f"FSDP 参数预取改走 D2D，并发均分后 {BW_CACHE_FSDP/1e9:.0f} GB/s", f"{STEP_OPT3:.2f} s", f"{MFU_OPT3*100:.1f}%", f"+{(MFU_OPT3-MFU_POOL)*100:.1f}"],
-        ["优化 5", "用后续层反向计算掩盖梯度同步", f"{STEP_OPT4:.2f} s", f"{MFU_OPT4*100:.1f}%", f"+{(MFU_OPT4-MFU_OPT3)*100:.1f}"],
-        ["优化 6", "参数面梯度同步按 200 GB/s × 95%", f"{STEP_OPT5:.2f} s", f"{MFU_OPT5*100:.1f}%", f"+{(MFU_OPT5-MFU_OPT4)*100:.1f}"],
-        ["优化 7", "在优化 6 上把参数面降为 200 GB/s × 50%", f"{STEP_OPT7:.2f} s", f"{MFU_OPT7*100:.1f}%", f"{(MFU_OPT7-MFU_OPT5)*100:+.1f}"],
+        ["阶段", "做法", "一步时间", "MFU", "相对上一档", "训练时长"],
+        ["基线", "全部重计算，参数面和 D2D 效率 70%，并发均分", f"{STEP_BASE:.2f} s", f"{MFU_BASE*100:.1f}%", "—", f"{train_days(STEP_BASE):.1f} 天"],
+        ["优化 1", "H2D 160 GB/s，只重算超带宽的激活", f"{STEP_OPT1:.2f} s", f"{MFU_OPT1*100:.1f}%", f"+{(MFU_OPT1-MFU_BASE)*100:.1f}", f"{train_days(STEP_OPT1):.1f} 天"],
+        ["优化 2", f"在网 cache + L1.5，D2D 效率 80%，并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s", f"{STEP_OPT2:.2f} s", f"{MFU_OPT2*100:.1f}%", f"+{(MFU_OPT2-MFU_OPT1)*100:.1f}", f"{train_days(STEP_OPT2):.1f} 天"],
+        ["优化 3", f"激活卸载到内存池，带宽 D2D/8、效率 70%，并发均分后 {BW_POOL_SHARE/1e9:.0f} GB/s", f"{STEP_POOL:.2f} s", f"{MFU_POOL*100:.1f}%", f"{(MFU_POOL-MFU_OPT2)*100:+.1f}", f"{train_days(STEP_POOL):.1f} 天"],
+        ["优化 4", f"FSDP 参数预取改走 D2D，并发均分后 {BW_CACHE_FSDP/1e9:.0f} GB/s", f"{STEP_OPT3:.2f} s", f"{MFU_OPT3*100:.1f}%", f"+{(MFU_OPT3-MFU_POOL)*100:.1f}", f"{train_days(STEP_OPT3):.1f} 天"],
+        ["优化 5", "用后续层反向计算掩盖梯度同步", f"{STEP_OPT4:.2f} s", f"{MFU_OPT4*100:.1f}%", f"+{(MFU_OPT4-MFU_OPT3)*100:.1f}", f"{train_days(STEP_OPT4):.1f} 天"],
+        ["优化 6", "参数面梯度同步按 200 GB/s × 95%", f"{STEP_OPT5:.2f} s", f"{MFU_OPT5*100:.1f}%", f"+{(MFU_OPT5-MFU_OPT4)*100:.1f}", f"{train_days(STEP_OPT5):.1f} 天"],
+        ["优化 7", "在优化 6 上把参数面降为 200 GB/s × 50%", f"{STEP_OPT7:.2f} s", f"{MFU_OPT7*100:.1f}%", f"{(MFU_OPT7-MFU_OPT5)*100:+.1f}", f"{train_days(STEP_OPT7):.1f} 天"],
     ]
-    table(s, 0.22, 0.58, 12.88, 3.42, rows, [1.25, 6.55, 1.55, 1.45, 2.08], 8)
+    table(s, 0.18, 0.58, 12.96, 3.42, rows, [1.05, 5.55, 1.35, 1.15, 1.45, 1.41], 8)
     text(s, 0.32, 4.06, 12.7, 2.85,
          f"基线：参数面 200 GB/s × 70% = {BW_OUT/1e9:.0f} GB/s，D2D 3600 GB/s × 70% = {BW_IN/1e9:.0f} GB/s。同一窗口内并发通信均分该平面带宽。一步时间计入末段卡露出的 EP 和 CP：CP 在上一层 MoE 预取，EP 按 2 段与计算重叠。\n"
          f"优化 2：cache 路径并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s，高于 HCA 分数峰值 {PEAK_HCA/1e9:.0f} GB/s，激活全保留。\n"
          f"优化 3：内存池 3600 GB/s / 8 × 70% = {BW_POOL/1e9:.0f} GB/s，并发均分后 {BW_POOL_SHARE/1e9:.0f} GB/s，低于 HCA 分数和 MoE 中间量峰值，这两项重算。集合通信侧 D2D 均分后 {BW_POOL_FSDP/1e9:.0f} GB/s。\n"
          f"优化 5：梯度同步铺在整段反向里。同步独占带宽时间 {SYNC_160:.2f} s，反向 CP/EP 加反向参数汇聚的链路占用 {SYNC_TRAFFIC_OPT5:.2f} s，争抢后同步完成 {SYNC_DONE_OPT5:.2f} s。反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT5:.2f} s，尾部 {TAIL_OPT4*1e3:.0f} ms。反向 CP/EP 露出按均分带宽计，为 {BWD_COMM_OPT5*1e3:.0f} ms。\n"
          f"优化 6：参数面 200 GB/s × 95% = {BW_CM/1e9:.0f} GB/s，同步独占时间 {SYNC_190:.2f} s，加上反向链路占用后完成 {SYNC_DONE_OPT6:.2f} s，反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT6:.2f} s，尾部 {TAIL_OPT5*1e3:.0f} ms。\n"
-         f"优化 7：参数面 200 GB/s × 50% = {BW_PARAM_HALF/1e9:.0f} GB/s。同步独占 {SYNC_HALF:.2f} s，加上反向链路 {SYNC_TRAFFIC_OPT7:.2f} s 后完成 {SYNC_DONE_OPT7:.2f} s，反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT7:.2f} s，尾部 {TAIL_OPT7*1e3:.0f} ms。MFU {MFU_OPT7*100:.1f}%，相对优化 6 变化 {(MFU_OPT7-MFU_OPT5)*100:+.1f} 个百分点。",
+         f"优化 7：参数面 200 GB/s × 50% = {BW_PARAM_HALF/1e9:.0f} GB/s。同步独占 {SYNC_HALF:.2f} s，加上反向链路 {SYNC_TRAFFIC_OPT7:.2f} s 后完成 {SYNC_DONE_OPT7:.2f} s，反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT7:.2f} s，尾部 {TAIL_OPT7*1e3:.0f} ms。MFU {MFU_OPT7*100:.1f}%，相对优化 6 变化 {(MFU_OPT7-MFU_OPT5)*100:+.1f} 个百分点。\n"
+         f"训练时长按 534T token 计算。一步 token = DP × 8M = {TOKENS_PER_STEP/1e9:.3f}B，步数 = 534T / 一步 token = {TRAIN_STEPS/1e3:.1f} 千步，训练时长 = 步数 × 一步时间。",
          11)
 
     def exposed_parts(bw_d2d, ag_on_d2d):
@@ -1406,6 +1414,47 @@ def build():
         ["路由专家对照", "16", f"{gb(EXPERT_STATE_16):.2f} GB", "2 个 DP 副本", f"超出 {gb(DENSE_STATE+EXPERT_STATE_16-FSDP_STATE_CAP):.2f} GB，不采用"],
     ]
     table(s, 0.28, 5.46, 12.76, 1.48, rows, [1.70, 1.15, 1.55, 4.15, 4.21], 10)
+
+    s = prs.slides.add_slide(blank)
+    chrome(s, 18, "基线和优化 6 的一步时间构成", foot)
+    base_fsdp = fsdp_breakdown(BW_OUT, BW_IN, False)["parts"]
+    base_parts = [
+        ("前向计算", FWD_COMPUTE),
+        ("反向计算", BWD_COMPUTE),
+        ("重计算", FWD_COMPUTE),
+        ("HCA 反向未盖住", base_fsdp["HCA 反向窗口"]),
+        ("CSA 反向未盖住", base_fsdp["CSA 反向窗口"]),
+        ("反向 CP/EP", BWD_COMM_BASE),
+        ("前向 CP/EP", FWD_COMM_BASE),
+        ("重计算通信", RECOMP_BASE),
+        ("步首汇聚", base_fsdp["步首汇聚"]),
+        ("步尾同步", base_fsdp["步尾同步"]),
+    ]
+    opt6_parts = [
+        ("前向计算", FWD_COMPUTE),
+        ("反向计算", BWD_COMPUTE),
+        ("反向 CP/EP", BWD_COMM_OPT6),
+        ("前向 CP/EP", FWD_COMM_OPT6),
+        ("步首汇聚", start_bus),
+        ("同步尾部", TAIL_OPT5),
+    ]
+    text(s, 0.32, 0.62, 6.2, 0.28, f"基线一步 {STEP_BASE:.2f} s，MFU {MFU_BASE*100:.1f}%，训练 {train_days(STEP_BASE):.1f} 天", 12, True, NAVY)
+    text(s, 6.90, 0.62, 6.1, 0.28, f"优化 6 一步 {STEP_OPT5:.2f} s，MFU {MFU_OPT5*100:.1f}%，训练 {train_days(STEP_OPT5):.1f} 天", 12, True, NAVY)
+    pie(s, 0.15, 0.90, 6.30, 3.15, [k for k, v in base_parts if v / STEP_BASE >= 0.005], [v for k, v in base_parts if v / STEP_BASE >= 0.005], legend=True)
+    pie(s, 6.85, 0.90, 6.30, 3.15, [k for k, v in opt6_parts if v / STEP_OPT5 >= 0.005], [v for k, v in opt6_parts if v / STEP_OPT5 >= 0.005], legend=True)
+
+    def part_rows(parts, step):
+        rows = [["部分", "时间", "占比"]]
+        for name, value in parts:
+            rows.append([name, f"{value:.3f} s", f"{value/step*100:.1f}%"])
+        rows.append(["合计", f"{step:.3f} s", "100%"])
+        return rows
+
+    table(s, 0.28, 4.10, 6.20, 2.55, part_rows(base_parts, STEP_BASE), [2.50, 1.80, 1.90], 8)
+    table(s, 6.85, 4.10, 6.20, 2.20, part_rows(opt6_parts, STEP_OPT5), [2.50, 1.80, 1.90], 8)
+    text(s, 0.32, 6.68, 12.7, 0.32,
+         f"基线一步 = 前向 + 反向 + 重计算 + 露出通信。优化 6 不重计算，梯度同步尾部为 {TAIL_OPT5*1e3:.0f} ms。训练时长按 534T token、一步 {TOKENS_PER_STEP/1e9:.3f}B token 计算。",
+         11)
 
     prs.save(OUT)
     print(f"saved {OUT}")

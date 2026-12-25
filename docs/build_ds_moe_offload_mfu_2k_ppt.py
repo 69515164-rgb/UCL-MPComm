@@ -195,7 +195,7 @@ T_EMBED_FWD = bound(gemm(T, H, VOCAB), ETA_GEMM, gemm_bytes(T, H, VOCAB), BW_OUT
 T_EMBED_BWD = 2 * T_EMBED_FWD
 T_ELEM = (2 * T * H * 2 * B) / avail(BW_OUT)
 # Two FSDP units per layer: attention weights, then MoE weights
-# (router, shared expert, and the local 4 routed experts).
+# (router, shared expert, and the local routed experts).
 AG_ATTN_CSA = P_CSA * AG_BYTES
 AG_ATTN_HCA = P_HCA * AG_BYTES
 AG_MOE = GATHER_EXP + GATHER_SHARE
@@ -401,7 +401,7 @@ def plane_time(byte_flows, bw):
     return sum(b for b in byte_flows if b > 0) / bw
 
 
-SYNC_D2D = (AR_INTRA_BYTES + RS_MOE) / BW_IN
+SYNC_D2D = (AR_INTRA_BYTES + RS_SHARE) / BW_IN
 SYNC_PARAM = sync_param_bytes() / BW_OUT
 AG_MOE_HIER = ag_moe_time(BW_IN, BW_OUT)
 AG_ATTN_HIER = ag_attn_time(max(AG_ATTN_CSA, AG_ATTN_HCA), BW_IN, BW_OUT)
@@ -414,7 +414,9 @@ def fsdp_breakdown(bw_param=None, bw_d2d=None, ag_on_d2d=False):
     # Hierarchical sync is staged: intra-supernode on D2D, then cross-supernode on the parameter plane.
     # Baseline through optimization 3: prefetch is hierarchical. Scale-out shares the parameter plane
     # with that cross-supernode sync. Optimization 4 puts the whole prefetch on D2D.
-    sync_d2d = (AR_INTRA_BYTES + RS_MOE) / bw_d2d
+    # Expert holder reduce is AR_INTRA. Dense MoE reduce-scatter starts on D2D.
+    # Expert FSDP reduce-scatter stays on the parameter plane: DP peers are in other supernodes.
+    sync_d2d = (AR_INTRA_BYTES + RS_SHARE) / bw_d2d
     sync_bytes = sync_param_bytes()
     if ag_on_d2d:
         ag_moe_t = AG_MOE / bw_d2d
@@ -488,9 +490,17 @@ def mfu_with(exposed, extra):
     return step, MODEL / (PEAK * step)
 
 
+# Baseline and optimization 1 do not put activation traffic on D2D.
+# Cache and pool offload share D2D with FSDP collectives, so those stages use half the D2D bandwidth.
+BW_CACHE_FSDP = BW_D2D80 / 2
+BW_POOL_FSDP = BW_IN / 2
 EXPOSED_PARAM = fsdp_exposed(BW_OUT, BW_OUT, BW_IN, False)
-EXPOSED_CACHE = fsdp_exposed(BW_OUT, BW_OUT, BW_D2D80, False)
-EXPOSED_BUS = fsdp_exposed(BW_D2D80, BW_OUT, BW_D2D80, True)
+EXPOSED_CACHE = fsdp_exposed(BW_OUT, BW_OUT, BW_CACHE_FSDP, False)
+EXPOSED_POOL = fsdp_exposed(BW_OUT, BW_OUT, BW_POOL_FSDP, False)
+EXPOSED_BUS = fsdp_exposed(BW_CACHE_FSDP, BW_OUT, BW_CACHE_FSDP, True)
+# Full recompute has no activation traffic on D2D, so the prefetch-plane comparison keeps the full D2D bandwidth.
+EXPOSED_HIER_RECOMPUTE = fsdp_exposed(BW_OUT, BW_OUT, BW_D2D80, False)
+EXPOSED_BUS_RECOMPUTE = fsdp_exposed(BW_D2D80, BW_OUT, BW_D2D80, True)
 # Slides 8, 11 and 12 still read the early full-retain step. Refresh it from the same window model.
 EXPOSED = EXPOSED_PARAM
 STEP_ALL, MFU_ALL = mfu_with(EXPOSED, 0.0)
@@ -499,11 +509,11 @@ STEP_FULL, MFU_FULL = mfu_with(EXPOSED, TIME_FULL)
 STEP_BASE, MFU_BASE = mfu_with(EXPOSED_PARAM, TIME_FULL)
 STEP_OPT1, MFU_OPT1 = mfu_with(EXPOSED_PARAM, TIME_H2D)
 STEP_OPT2, MFU_OPT2 = mfu_with(EXPOSED_CACHE, 0.0)
-STEP_POOL, MFU_POOL = mfu_with(EXPOSED_PARAM, TIME_H2D)
+STEP_POOL, MFU_POOL = mfu_with(EXPOSED_POOL, TIME_H2D)
 STEP_OPT3, MFU_OPT3 = mfu_with(EXPOSED_BUS, 0.0)
 STEP_BUS_SEL, MFU_BUS_SEL = mfu_with(EXPOSED_BUS, TIME_SEL)
-STEP_BUS_FULL, MFU_BUS_FULL = mfu_with(EXPOSED_BUS, TIME_FULL)
-STEP_CACHE_FULL, MFU_CACHE_FULL = mfu_with(EXPOSED_CACHE, TIME_FULL)
+STEP_BUS_FULL, MFU_BUS_FULL = mfu_with(EXPOSED_BUS_RECOMPUTE, TIME_FULL)
+STEP_CACHE_FULL, MFU_CACHE_FULL = mfu_with(EXPOSED_HIER_RECOMPUTE, TIME_FULL)
 BW_CM = BW_PARAM_RAW * 0.95
 
 
@@ -519,16 +529,17 @@ def grad_sync_time(bw_param, bw_d2d=None):
 def pipe_step(bw_param, bw_d2d=None):
     bw_d2d = BW_D2D80 if bw_d2d is None else bw_d2d
     sync, ar = grad_sync_time(bw_param, bw_d2d)
-    start = AG_EMB / BW_D2D80 + max(0.0, AG_ATTN_CSA / BW_D2D80 - T_EMBED_FWD)
+    start = AG_EMB / bw_d2d + max(0.0, AG_ATTN_CSA / bw_d2d - T_EMBED_FWD)
     bwd_wall = max(BWD_TIME, sync)
     step = FWD_TIME + bwd_wall + start
     return step, MODEL / (PEAK * step), sync, ar, max(0.0, sync - BWD_TIME)
 
 
-SYNC_160, AR_160 = grad_sync_time(BW_OUT, BW_D2D80)
-SYNC_190, AR_190 = grad_sync_time(BW_CM, BW_D2D80)
-STEP_OPT4, MFU_OPT4, _, _, TAIL_OPT4 = pipe_step(BW_OUT, BW_D2D80)
-STEP_OPT5, MFU_OPT5, _, _, TAIL_OPT5 = pipe_step(BW_CM, BW_D2D80)
+SYNC_BASE, AR_BASE = grad_sync_time(BW_OUT, BW_IN)
+SYNC_160, AR_160 = grad_sync_time(BW_OUT, BW_CACHE_FSDP)
+SYNC_190, AR_190 = grad_sync_time(BW_CM, BW_CACHE_FSDP)
+STEP_OPT4, MFU_OPT4, _, _, TAIL_OPT4 = pipe_step(BW_OUT, BW_CACHE_FSDP)
+STEP_OPT5, MFU_OPT5, _, _, TAIL_OPT5 = pipe_step(BW_CM, BW_CACHE_FSDP)
 
 
 def rgb(value):
@@ -752,7 +763,7 @@ def build():
     ]
     table(s, 0.28, 0.68, 12.75, 5.55, rows, [2.3, 5.0, 5.45], 10)
     text(s, 0.38, 6.35, 12.55, 0.55,
-         f"节点内带宽用于超节点内 EP，以及稠密梯度在超节点内的归约。CP=4096 跨 2 个超节点，压缩 KV 汇聚走节点间 {BW_OUT/1e9:.0f} GB/s。FSDP 的 FP16 参数汇聚和 FP32 梯度 reduce-scatter 也走节点间带宽。同一平面上的通信并发时均分该平面带宽。",
+         f"节点内带宽用于超节点内 EP、稠密梯度归约，以及层次化预取的 D2D 广播。CP=4096 跨 2 个超节点，压缩 KV 汇聚走节点间 {BW_OUT/1e9:.0f} GB/s。FSDP 跨超节点的远端分片和跨超节点梯度同步走参数面。同一平面上的通信并发时均分该平面带宽。",
          11)
 
     s = prs.slides.add_slide(blank)
@@ -814,7 +825,7 @@ def build():
     text(s, 9.85, 1.28, 3.05, 0.78, "取回时间 ≤ 重叠窗口\n则计算不等待 H2D", 11, False, INK)
     text(s, 0.38, 2.20, 12.5, 0.85,
          "带宽公式：所需带宽 = 搬运字节 / 可重叠窗口。峰值带宽 = 单层取回字节 / 该算子反向时间。平均带宽 = 单卡卸载总量 / 反向计算时间。\n"
-         f"本配置峰值：末段卡 HCA 分数 51.63 GB / 43.55 ms = {PEAK_HCA/1e9:.0f} GB/s。平均：卸载 {gb(OFF_ALL):.0f} GB / 反向 {BWD_TIME:.2f} s = {AVG_ALL/1e9:.0f} GB/s。",
+         f"本配置峰值：末段卡 HCA 分数 {gb(HCA_SCORE_LAYER):.2f} GB / {2*LAST['t_hca']*1e3:.2f} ms = {PEAK_HCA/1e9:.0f} GB/s。平均：卸载 {gb(OFF_ALL):.0f} GB / 反向 {BWD_TIME:.2f} s = {AVG_ALL/1e9:.0f} GB/s。",
          12)
     rows = [
         ["反向消费点", "需要的激活", "已卸载则", "未保留则"],
@@ -826,7 +837,7 @@ def build():
     table(s, 0.28, 3.20, 12.75, 2.35, rows, [2.4, 3.9, 3.5, 2.95], 10)
     text(s, 0.38, 5.70, 12.55, 1.15,
          "前向 D2H 同理：激活生成后写入 DRAM，窗口是后续计算时间。所需 D2H 带宽 = 单层卸载字节 / 后续计算时间。\n"
-         f"压缩 KV 优先留在 HBM。若前端卡卸载这 2.68 GB，窗口只有 2.84 ms，峰值会到 {PEAK_KV/1e9:.0f} GB/s。",
+         f"压缩 KV 优先留在 HBM。若前端卡卸载这 {gb(CP_BYTES):.2f} GB，窗口只有 {2*EARLY['t_csa']*1e3:.2f} ms，峰值会到 {PEAK_KV/1e9:.0f} GB/s。",
          12)
 
     s = prs.slides.add_slide(blank)
@@ -834,12 +845,12 @@ def build():
     rows = [["激活", "单卡 61 层", "放置", "取回峰值 H2D", "不重算"]]
     placement = [
         ("HCA 分数", ACT["HCA 分数"], "DRAM", f"{PEAK_HCA/1e9:.0f} GB/s"),
-        ("MoE 中间量", ACT["MoE 中间量"], "DRAM", "224 GB/s"),
-        ("路由专家输入", ACT["路由专家输入"], f"HBM {gb(RESIDENT - (ACT['mHC 残差'] + ACT['CSA 压缩 KV'] + ACT['Indexer key'] + ACT['HCA 压缩 KV'] + ACT['注意力输出'] + ACT['Q latent'] + ACT['共享专家输入'])):.0f} GB，其余 DRAM", "109 GB/s"),
-        ("Indexer 分数", ACT["Indexer 分数"], "DRAM", "115 GB/s"),
+        ("MoE 中间量", ACT["MoE 中间量"], "DRAM", f"{PEAK_MOE_MID/1e9:.0f} GB/s"),
+        ("路由专家输入", ACT["路由专家输入"], f"HBM {gb(RESIDENT - (ACT['mHC 残差'] + ACT['CSA 压缩 KV'] + ACT['Indexer key'] + ACT['HCA 压缩 KV'] + ACT['注意力输出'] + ACT['Q latent'] + ACT['共享专家输入'])):.0f} GB，其余 DRAM", f"{PEAK_ROUTE/1e9:.0f} GB/s"),
+        ("Indexer 分数", ACT["Indexer 分数"], "DRAM", f"{PEAK_IDX/1e9:.0f} GB/s"),
         ("CSA 压缩 KV", ACT["CSA 压缩 KV"], "HBM", "0，不卸载"),
         ("Indexer key", ACT["Indexer key"], "HBM", "0，不卸载"),
-        ("CSA 分数", ACT["CSA 分数"], "DRAM", "12 GB/s"),
+        ("CSA 分数", ACT["CSA 分数"], "DRAM", f"{PEAK_CSA_SCORE/1e9:.0f} GB/s"),
         ("Q 上投影", ACT["Q 上投影"], "DRAM", "低"),
         ("注意力输出", ACT["注意力输出"], "HBM", "0，不卸载"),
         ("mHC 残差", ACT["mHC 残差"], "HBM", "0，不卸载"),
@@ -863,7 +874,7 @@ def build():
         ["重算内容", "无", "分数、投影、MoE 中间量", "除残差外全部重算"],
         ["单卡激活", f"{gb(TOTAL_ACT):.0f} GB", f"{gb(KEEP_SEL):.0f} GB", "约 12 GB"],
         ["HBM 驻留上限", f"{gb(RESIDENT):.1f} GB", f"{gb(ROOM):.1f} GB", f"{gb(ROOM):.1f} GB"],
-        ["H2D 取回缓冲", f"{gb(RELOAD_BUF):.1f} GB 双缓冲", "4.8 GB，24 GB 预留可覆盖", "0"],
+        ["H2D 取回缓冲", f"{gb(RELOAD_BUF):.1f} GB 双缓冲", f"{gb(RT*H*B):.1f} GB，24 GB 预留可覆盖", "0"],
         ["单卡卸载", f"{gb(OFF_ALL):.0f} GB", f"{gb(OFF_SEL):.0f} GB", "0"],
         ["峰值 H2D", f"{PEAK_HCA/1e9:.0f} GB/s", f"{PEAK_ROUTE/1e9:.0f} GB/s", "0"],
         ["平均 H2D", f"{AVG_ALL/1e9:.0f} GB/s", f"{AVG_SEL/1e9:.0f} GB/s", "0"],
@@ -874,7 +885,7 @@ def build():
     ]
     table(s, 0.28, 0.68, 12.75, 5.15, rows, [2.3, 3.4, 3.6, 3.45], 11)
     text(s, 0.38, 6.00, 12.55, 0.85,
-         f"全保留相对全层重计算，MFU 从 {MFU_FULL*100:.1f}% 提到 {MFU_ALL*100:.1f}%，相对提升 {(MFU_ALL/MFU_FULL-1)*100:.0f}%。前提是 H2D 峰值能到 {PEAK_HCA/1e9:.0f} GB/s，且 DRAM 能放下单卡 {gb(OFF_ALL):.0f} GB。",
+         f"本页全保留按基线 D2D 70% 和层次化预取计。MFU 从全层重计算的 {MFU_FULL*100:.1f}% 提到 {MFU_ALL*100:.1f}%，相对提升 {(MFU_ALL/MFU_FULL-1)*100:.0f}%。前提是 H2D 峰值能到 {PEAK_HCA/1e9:.0f} GB/s，且 DRAM 能放下单卡 {gb(OFF_ALL):.0f} GB。cache 路径全保留见第 1 页和第 15 页。",
          12)
 
     s = prs.slides.add_slide(blank)
@@ -899,7 +910,7 @@ def build():
         ["前向，61 层合计", "两次层次化 AllGather", "FP16", f"{gb(L*GATHER):.1f} GB", f"{L*(AG_MOE_HIER+AG_ATTN_HIER):.2f} s"],
         ["反向，每层再两次", "层次化 AllGather", "FP16，2 字节", f"attention 与 MoE 各一次", f"{(AG_MOE_HIER+AG_ATTN_HIER)*1e3:.2f} ms"],
         ["反向，61 层合计", "两次层次化 AllGather", "FP16", f"{gb(L*GATHER):.1f} GB", f"{L*(AG_MOE_HIER+AG_ATTN_HIER):.2f} s"],
-        ["反向，梯度同步", "ReduceScatter", "FP32，4 字节", f"{gb(RS):.1f} GB", f"{RS/BW_OUT:.2f} s"],
+        ["反向，梯度同步", "层次化 ReduceScatter", "FP32，4 字节", f"{gb(RS):.1f} GB", f"{SYNC_BASE:.2f} s"],
         ["嵌入 / 输出头，各一次", "层次化 AG，RS FP32", "2 字节 / 4 字节", f"AG {gb(AG_EMB):.2f} GB，RS {gb(RS_EMB):.2f} GB", f"AG {AG_EMB_HIER*1e3:.2f} ms"],
     ]
     table(s, 0.28, 3.78, 12.75, 2.35, rows, [2.7, 2.3, 2.3, 3.15, 2.3], 10)
@@ -961,7 +972,7 @@ def build():
         ["HBM 额度", f"{gb(ROOM):.1f} GB = 384 − 状态 {gb(STATE):.2f} − 预留 24", "状态按每参数 18 字节；DP 变小则卸载增加"],
         ["H2D 落点", f"双缓冲 {gb(RELOAD_BUF):.1f} GB，驻留上限 {gb(RESIDENT):.1f} GB", "不留缓冲则取回数据没有 HBM 落点"],
         ["FSDP 临时权重", f"当前单元加预取约 {gb(AG_ATTN_CSA+AG_MOE):.1f} GB，放在 24 GB 预留", "完整权重用完后释放，只留分片"],
-        ["全保留", "分数、中间量、投影都保留", f"卸载 {gb(OFF_ALL):.0f} GB，MFU {MFU_ALL*100:.1f}%"],
+        ["全保留", "分数、中间量、投影都保留", f"卸载 {gb(OFF_ALL):.0f} GB，基线 D2D 70% 时 MFU {MFU_ALL*100:.1f}%"],
         ["H2D 上限", f"cache 路径并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s", "内存池并发均分后不够 HCA 分数峰值，该档重算"],
         ["峰值窗口", "单层字节 / 该算子反向时间", "反向按前向 2 倍"],
         ["FSDP 精度", "AllGather 用 FP16 参数，ReduceScatter 用 FP32 梯度", "若梯度也按 FP16 同步，RS 字节减半"],
@@ -1048,14 +1059,14 @@ def build():
     s = prs.slides.add_slide(blank)
     chrome(s, 14, f"FSDP 参数预取：参数面 {BW_OUT/1e9:.0f} GB/s 与总线平面 {BW_D2D80/1e9:.0f} GB/s", foot)
     text(s, 0.32, 0.62, 12.7, 0.50,
-         f"参数面按节点间 200 GB/s、效率 70%，有效 {BW_OUT/1e9:.0f} GB/s。总线平面按节点内 D2D 4 TB/s、效率 80%，有效 {BW_D2D80/1e9:.0f} GB/s。梯度同步做层次化：超节点内走 D2D，跨超节点走参数面。同一窗口并发通信均分带宽。这里只改前向、反向的参数预取带宽。",
+         f"参数面按节点间 200 GB/s、效率 70%，有效 {BW_OUT/1e9:.0f} GB/s。总线平面按节点内 D2D 4 TB/s、效率 80%，有效 {BW_D2D80/1e9:.0f} GB/s。全保留时激活取回与集合通信并发，D2D 均分后 {BW_CACHE_FSDP/1e9:.0f} GB/s。梯度同步做层次化。这里只改前向、反向的参数预取带宽。",
          12)
     rows = [
         ["项目", "层次化预取", "总线平面预取"],
-        ["有效带宽", f"{BW_OUT/1e9:.0f} GB/s", f"{BW_D2D80/1e9:.0f} GB/s"],
-        ["MoE 参数汇聚", f"{gb(AG_MOE):.2f} GB，层次化 {ag_moe_time(BW_D2D80, BW_OUT)*1e3:.2f} ms", f"{gb(AG_MOE):.2f} GB，{AG_MOE/BW_D2D80*1e3:.2f} ms"],
-        ["CSA attention 汇聚", f"{gb(AG_ATTN_CSA):.2f} GB，层次化 {ag_attn_time(AG_ATTN_CSA, BW_D2D80, BW_OUT)*1e3:.2f} ms", f"{gb(AG_ATTN_CSA):.2f} GB，{AG_ATTN_CSA/BW_D2D80*1e3:.2f} ms"],
-        ["末段卡前向", "MoE 汇聚可被 HCA attention 盖住", "汇聚不到 1 ms，前向可盖住"],
+        ["有效带宽", f"参数面 {BW_OUT/1e9:.0f} GB/s，D2D 均分后 {BW_CACHE_FSDP/1e9:.0f} GB/s", f"D2D 均分后 {BW_CACHE_FSDP/1e9:.0f} GB/s"],
+        ["MoE 参数汇聚", f"{gb(AG_MOE):.2f} GB，层次化 {ag_moe_time(BW_CACHE_FSDP, BW_OUT)*1e3:.2f} ms", f"{gb(AG_MOE):.2f} GB，{AG_MOE/BW_CACHE_FSDP*1e3:.2f} ms"],
+        ["CSA attention 汇聚", f"{gb(AG_ATTN_CSA):.2f} GB，层次化 {ag_attn_time(AG_ATTN_CSA, BW_CACHE_FSDP, BW_OUT)*1e3:.2f} ms", f"{gb(AG_ATTN_CSA):.2f} GB，{AG_ATTN_CSA/BW_CACHE_FSDP*1e3:.2f} ms"],
+        ["末段卡前向", "MoE 汇聚可被 HCA attention 盖住", "汇聚不到 2 ms，前向可盖住"],
         ["反向 attention 窗口", "同步与预取的参数面一段并发均分", "预取改走 D2D，参数面只剩同步"],
         ["一步露出的 FSDP 通信", f"{EXPOSED_CACHE*1e3:.0f} ms", f"{EXPOSED_BUS*1e3:.0f} ms"],
         ["全保留不重算 MFU", f"{MFU_OPT2*100:.1f}%", f"{MFU_OPT3*100:.1f}%"],
@@ -1063,8 +1074,8 @@ def build():
     ]
     table(s, 0.28, 1.22, 12.75, 4.15, rows, [3.3, 4.7, 4.75], 11)
     text(s, 0.32, 5.55, 12.7, 1.30,
-         f"层次化预取的 MoE 汇聚 {ag_moe_time(BW_D2D80, BW_OUT)*1e3:.2f} ms，其中参数面只取远端分片 {moe_ag_scale_out_bytes()/1e9:.2f} GB。总线平面把整段预取放到 D2D，MoE 汇聚 {AG_MOE/BW_D2D80*1e3:.2f} ms。\n"
-         f"全保留不重算时，反向窗口按 D2D 80% 计。层次化路径上，参数面同步 {sync_param_bytes()/BW_OUT*1e3:.1f} ms 与远端分片并发均分，一步露出 {EXPOSED_CACHE*1e3:.0f} ms，MFU {MFU_OPT2*100:.1f}%。改走总线平面后，参数面不再和预取均分，露出 {EXPOSED_BUS*1e3:.0f} ms，MFU {MFU_OPT3*100:.1f}%，增加 {(MFU_OPT3-MFU_OPT2)*100:.1f} 个百分点。\n"
+         f"层次化预取的 MoE 汇聚 {ag_moe_time(BW_CACHE_FSDP, BW_OUT)*1e3:.2f} ms，其中参数面只取远端分片 {moe_ag_scale_out_bytes()/1e9:.2f} GB。总线平面把整段预取放到 D2D，均分后 MoE 汇聚 {AG_MOE/BW_CACHE_FSDP*1e3:.2f} ms。\n"
+         f"全保留不重算时，层次化路径上参数面同步 {sync_param_bytes()/BW_OUT*1e3:.1f} ms 与远端分片并发均分，一步露出 {EXPOSED_CACHE*1e3:.0f} ms，MFU {MFU_OPT2*100:.1f}%。改走总线平面后，参数面不再和预取均分，露出 {EXPOSED_BUS*1e3:.0f} ms，MFU {MFU_OPT3*100:.1f}%，增加 {(MFU_OPT3-MFU_OPT2)*100:.1f} 个百分点。\n"
          "前向在两种平面上都能盖住。总线平面减少的是反向窗口里参数面的并发占用。梯度同步里，超节点内一段走 D2D，跨超节点一段走参数面。",
          12)
 
@@ -1076,7 +1087,7 @@ def build():
         ["优化 1", "H2D 160 GB/s，只重算超带宽的激活", f"{STEP_OPT1:.2f} s", f"{MFU_OPT1*100:.1f}%", f"+{(MFU_OPT1-MFU_BASE)*100:.1f}"],
         ["优化 2", f"在网 cache + L1.5，D2D 效率 80%，并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s", f"{STEP_OPT2:.2f} s", f"{MFU_OPT2*100:.1f}%", f"+{(MFU_OPT2-MFU_OPT1)*100:.1f}"],
         ["优化 3", f"激活卸载到内存池，带宽 D2D/8、效率 70%，并发均分后 {BW_POOL_SHARE/1e9:.0f} GB/s", f"{STEP_POOL:.2f} s", f"{MFU_POOL*100:.1f}%", f"{(MFU_POOL-MFU_OPT2)*100:+.1f}"],
-        ["优化 4", "FSDP 参数预取改走 D2D 80%", f"{STEP_OPT3:.2f} s", f"{MFU_OPT3*100:.1f}%", f"+{(MFU_OPT3-MFU_POOL)*100:.1f}"],
+        ["优化 4", f"FSDP 参数预取改走 D2D，并发均分后 {BW_CACHE_FSDP/1e9:.0f} GB/s", f"{STEP_OPT3:.2f} s", f"{MFU_OPT3*100:.1f}%", f"+{(MFU_OPT3-MFU_POOL)*100:.1f}"],
         ["优化 5", "用后续层反向计算掩盖梯度同步", f"{STEP_OPT4:.2f} s", f"{MFU_OPT4*100:.1f}%", f"+{(MFU_OPT4-MFU_OPT3)*100:.1f}"],
         ["优化 6", "参数面梯度同步按 200 GB/s × 95%", f"{STEP_OPT5:.2f} s", f"{MFU_OPT5*100:.1f}%", f"+{(MFU_OPT5-MFU_OPT4)*100:.1f}"],
     ]
@@ -1084,7 +1095,7 @@ def build():
     text(s, 0.32, 4.28, 12.7, 2.55,
          f"基线：参数面 200 GB/s × 70% = {BW_OUT/1e9:.0f} GB/s，D2D 4 TB/s × 70% = {BW_IN/1e9:.0f} GB/s。同一窗口内并发通信均分该平面带宽。\n"
          f"优化 2：cache 路径并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s，高于 HCA 分数峰值 {PEAK_HCA/1e9:.0f} GB/s，激活全保留。\n"
-         f"优化 3：内存池 4 TB/s / 8 × 70% = {BW_POOL/1e9:.0f} GB/s，并发均分后 {BW_POOL_SHARE/1e9:.0f} GB/s，低于 HCA 分数和 MoE 中间量峰值，这两项重算。\n"
+         f"优化 3：内存池 4 TB/s / 8 × 70% = {BW_POOL/1e9:.0f} GB/s，并发均分后 {BW_POOL_SHARE/1e9:.0f} GB/s，低于 HCA 分数和 MoE 中间量峰值，这两项重算。集合通信侧 D2D 均分后 {BW_POOL_FSDP/1e9:.0f} GB/s。\n"
          f"优化 5：梯度同步与更早的反向计算重叠。参数面仍按 {BW_OUT/1e9:.0f} GB/s。同步 {SYNC_160:.2f} s，反向 {BWD_TIME:.2f} s，尾部 {TAIL_OPT4*1e3:.0f} ms。\n"
          f"优化 6：参数面 200 GB/s × 95% = {BW_CM/1e9:.0f} GB/s，同步 {SYNC_190:.2f} s。从基线 {MFU_BASE*100:.1f}% 到 {MFU_OPT5*100:.1f}%，增加 {(MFU_OPT5-MFU_BASE)*100:.1f} 个百分点。",
          11)
@@ -1092,13 +1103,13 @@ def build():
     def exposed_parts(bw_d2d, ag_on_d2d):
         return fsdp_breakdown(BW_OUT, bw_d2d, ag_on_d2d)["parts"]
 
-    start_bus = AG_EMB / BW_D2D80 + max(0.0, AG_ATTN_CSA / BW_D2D80 - T_EMBED_FWD)
+    start_bus = AG_EMB / BW_CACHE_FSDP + max(0.0, AG_ATTN_CSA / BW_CACHE_FSDP - T_EMBED_FWD)
     stages = [
         ("基线", STEP_BASE, exposed_parts(BW_IN, False)),
         ("优化1", STEP_OPT1, exposed_parts(BW_IN, False)),
-        ("优化2", STEP_OPT2, exposed_parts(BW_D2D80, False)),
-        ("优化3", STEP_POOL, exposed_parts(BW_IN, False)),
-        ("优化4", STEP_OPT3, exposed_parts(BW_D2D80, True)),
+        ("优化2", STEP_OPT2, exposed_parts(BW_CACHE_FSDP, False)),
+        ("优化3", STEP_POOL, exposed_parts(BW_POOL_FSDP, False)),
+        ("优化4", STEP_OPT3, exposed_parts(BW_CACHE_FSDP, True)),
         ("优化5", STEP_OPT4, {"同步尾部": TAIL_OPT4, "步首汇聚": start_bus}),
         ("优化6", STEP_OPT5, {"步首汇聚": start_bus}),
     ]
@@ -1160,7 +1171,9 @@ def build():
     print(f"ROOM {gb(ROOM):.1f} RESIDENT {gb(RESIDENT):.1f} BUF {gb(RELOAD_BUF):.1f} TOTAL {gb(TOTAL_ACT):.1f} OFF {gb(OFF_ALL):.1f} AVG {AVG_ALL/1e9:.1f} MFU {MFU_ALL*100:.2f}")
     print(f"STATE {gb(STATE):.2f} AG {gb(GATHER):.2f} RS {gb(RS):.1f} EXPOSE {EXPOSED*1e3:.1f} STEP {STEP_ALL:.3f} SEL {MFU_SEL*100:.2f} FULL {MFU_FULL*100:.2f}")
     print(f"HCA_EXPOSE {HCA_BWD_EXPOSE*1e3:.2f} x{N_HCA} CSA_EXPOSE {CSA_BWD_EXPOSE*1e3:.2f} MOE_EXPOSE {MOE_BWD_EXPOSE*1e3:.2f} START {EXPOSE_START*1e3:.1f} END {EXPOSE_END*1e3:.1f}")
-    print(f"FWD hide attn {AG_MOE/BW_OUT:.4f} < HCA {LAST_ATTN_HCA:.4f} moe {AG_ATTN_CSA/BW_OUT:.4f} < {LAST_MOE:.4f}")
+    print(f"FWD hide attn {AG_MOE_HIER:.4f} < HCA {LAST_ATTN_HCA:.4f} moe {ag_attn_time(AG_ATTN_CSA, BW_IN, BW_OUT):.4f} < {LAST_MOE:.4f}")
+    print(f"SYNC_BASE {SYNC_BASE:.3f} EXPOSED_CACHE {EXPOSED_CACHE*1e3:.1f} EXPOSED_POOL {EXPOSED_POOL*1e3:.1f} EXPOSED_BUS {EXPOSED_BUS*1e3:.1f}")
+    print(f"STACK base {MFU_BASE*100:.2f} opt1 {MFU_OPT1*100:.2f} opt2 {MFU_OPT2*100:.2f} pool {MFU_POOL*100:.2f} opt4 {MFU_OPT3*100:.2f} opt5 {MFU_OPT4*100:.2f}")
     print(f"BWD moe need {MOE_BWD_NEED_HCA*1e3:.1f} window {2*LAST_MOE*1e3:.1f} hca need {HCA_BWD_NEED*1e3:.1f} window {2*LAST_ATTN_HCA*1e3:.1f}")
     print(f"OPT4 step {STEP_OPT4:.3f} MFU {MFU_OPT4*100:.2f} sync {SYNC_160:.3f} tail {TAIL_OPT4*1e3:.1f}")
     print(f"OPT5 step {STEP_OPT5:.3f} MFU {MFU_OPT5*100:.2f} sync {SYNC_190:.3f} tail {TAIL_OPT5*1e3:.1f}")

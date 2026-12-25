@@ -421,12 +421,28 @@ def attn_ag_plane_bytes(is_hca, ag_on_d2d):
     return ag, hier_scale_out_bytes(ag, SN)
 
 
-def cp_gather_shared(kv_bytes, is_hca, bw_d2d, bw_param, ag_on_d2d):
+def cp_gather_shared(kv_bytes, is_hca, bw_d2d, bw_param, ag_on_d2d, extra_d2d=0.0):
     # Prefetch of the next layer shares the MoE window with that layer's attention AllGather.
+    # extra_d2d is other D2D traffic in the same window, such as the middle EP chunks.
     intra = kv_bytes * CP_RANKS_INTRA / CP
     inter = kv_bytes * CP_RANKS_INTER / CP
     ag_d2d, ag_param = attn_ag_plane_bytes(is_hca, ag_on_d2d)
-    return plane_time([intra, ag_d2d], bw_d2d) + plane_time([inter, ag_param], bw_param)
+    return plane_time([intra, ag_d2d, extra_d2d], bw_d2d) + plane_time([inter, ag_param], bw_param)
+
+
+def ep_middle_bytes():
+    # Two chunks: the hidden middle is one dispatch chunk plus one combine chunk.
+    return max(EP_SEND, EP_RECV)
+
+
+def bwd_ag_time(bw_d2d, bw_param, ag_on_d2d):
+    if ag_on_d2d:
+        attn = max(AG_ATTN_CSA, AG_ATTN_HCA) / bw_d2d
+        moe = AG_MOE / bw_d2d
+    else:
+        attn = ag_attn_time(max(AG_ATTN_CSA, AG_ATTN_HCA), bw_d2d, bw_param)
+        moe = ag_moe_time(bw_d2d, bw_param)
+    return L * (attn + moe)
 
 
 def ep_chunk_ends(ep):
@@ -448,11 +464,13 @@ def cp_ep_comm(bw_d2d, bw_param, ag_on_d2d=False, spill_hca=0.0, spill_csa=0.0, 
         if layer < L:
             nxt_hca = layer_is_hca(layer + 1)
             kv = HCA_KV_BYTES if nxt_hca else CSA_KV_BYTES
-            nxt = cp_gather_shared(kv, nxt_hca, bw_d2d, bw_param, ag_on_d2d)
-        # The MoE window covers this layer's middle EP chunks and the next CP gather.
-        tail = max(0.0, middle + nxt - LAST_MOE)
+            # Middle EP chunks, next CP gather, and next attention AllGather share this MoE window.
+            nxt = cp_gather_shared(kv, nxt_hca, bw_d2d, bw_param, ag_on_d2d, ep_middle_bytes())
+        else:
+            nxt = ep_middle_bytes() / bw_d2d
+        tail = max(0.0, nxt - LAST_MOE)
         fwd += ends + tail
-        ep_fwd += ends + max(0.0, middle - LAST_MOE)
+        ep_fwd += ends + max(0.0, ep_middle_bytes() / bw_d2d - LAST_MOE)
     # Backward EP carries activation gradients. Combine-bwd waits for the expert input gradient,
     # and dispatch-bwd must finish before the previous layer. Only the middle chunks overlap
     # this layer's MoE backward compute. The first and last chunks stay on the critical path.
@@ -469,7 +487,11 @@ def cp_ep_comm(bw_d2d, bw_param, ag_on_d2d=False, spill_hca=0.0, spill_csa=0.0, 
         bw_ep = bw_d2d / 2 if share else bw_d2d
         ep_b = ep_layer_time(bw_ep)
         ends = ep_chunk_ends(ep_b)
-        middle = ep_b - ends
+        # MoE backward also issues this layer's attention ReduceScatter and the attention AllGather.
+        attn_bytes = (RS_ATTN_HCA if layer_is_hca(layer) else RS_ATTN_CSA) + (
+            AG_ATTN_HCA if layer_is_hca(layer) else AG_ATTN_CSA
+        )
+        middle = plane_time([ep_middle_bytes(), attn_bytes], bw_ep)
         bwd_ep += ends + max(0.0, middle - 2 * LAST_MOE)
         share_cp = share_bwd
         if not share_cp:
@@ -695,8 +717,8 @@ def pipe_step(bw_param, bw_d2d=None):
     # Opt 5 keeps gradient sync in flight across backward, so CP/EP share both planes with it.
     _, bwd_comm, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, BW_OUT, True, share_bwd=True)
     bwd_wall = BWD_COMPUTE + bwd_comm
-    traffic = bwd_cp_ep_traffic(BW_CACHE_SHARE, BW_OUT)
-    # Equal share: sync finishes after its own bytes and the backward CP/EP bytes have crossed.
+    traffic = bwd_cp_ep_traffic(BW_CACHE_SHARE, BW_OUT) + bwd_ag_time(BW_CACHE_SHARE, BW_OUT, True)
+    # Equal share: sync finishes after its own bytes, backward CP/EP, and backward AllGather.
     tail = max(0.0, sync + traffic - bwd_wall)
     step = FWD_COMPUTE + fwd_comm + bwd_wall + tail + start
     return step, MODEL / (PEAK * step), sync, ar, tail
@@ -708,7 +730,7 @@ SYNC_190, AR_190 = grad_sync_time(BW_CM, BW_CACHE_FSDP)
 STEP_OPT4, MFU_OPT4, _, _, TAIL_OPT4 = pipe_step(BW_OUT, BW_CACHE_FSDP)
 STEP_OPT5, MFU_OPT5, _, _, TAIL_OPT5 = pipe_step(BW_CM, BW_CACHE_FSDP)
 _, BWD_COMM_OPT5, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, BW_OUT, True, share_bwd=True)
-SYNC_TRAFFIC_OPT5 = bwd_cp_ep_traffic(BW_CACHE_SHARE, BW_OUT)
+SYNC_TRAFFIC_OPT5 = bwd_cp_ep_traffic(BW_CACHE_SHARE, BW_OUT) + bwd_ag_time(BW_CACHE_SHARE, BW_OUT, True)
 SYNC_DONE_OPT5 = SYNC_160 + SYNC_TRAFFIC_OPT5
 SYNC_DONE_OPT6 = SYNC_190 + SYNC_TRAFFIC_OPT5
 
@@ -1268,8 +1290,8 @@ def build():
          f"基线：参数面 200 GB/s × 70% = {BW_OUT/1e9:.0f} GB/s，D2D 3600 GB/s × 70% = {BW_IN/1e9:.0f} GB/s。同一窗口内并发通信均分该平面带宽。一步时间计入末段卡露出的 EP 和 CP：CP 在上一层 MoE 预取，EP 按 2 段与计算重叠。\n"
          f"优化 2：cache 路径并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s，高于 HCA 分数峰值 {PEAK_HCA/1e9:.0f} GB/s，激活全保留。\n"
          f"优化 3：内存池 3600 GB/s / 8 × 70% = {BW_POOL/1e9:.0f} GB/s，并发均分后 {BW_POOL_SHARE/1e9:.0f} GB/s，低于 HCA 分数和 MoE 中间量峰值，这两项重算。集合通信侧 D2D 均分后 {BW_POOL_FSDP/1e9:.0f} GB/s。\n"
-         f"优化 5：梯度同步铺在整段反向里。同步独占带宽时间 {SYNC_160:.2f} s，反向 CP/EP 链路占用 {SYNC_TRAFFIC_OPT5:.2f} s，争抢后同步完成 {SYNC_DONE_OPT5:.2f} s。反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT5:.2f} s，尾部 {TAIL_OPT4*1e3:.0f} ms。反向 CP/EP 露出按均分带宽计，为 {BWD_COMM_OPT5*1e3:.0f} ms。\n"
-         f"优化 6：参数面 200 GB/s × 95% = {BW_CM/1e9:.0f} GB/s，同步独占时间 {SYNC_190:.2f} s，加上 CP/EP 链路后完成 {SYNC_DONE_OPT6:.2f} s，仍短于反向墙钟，一步时间和 MFU 与优化 5 相同。从基线 {MFU_BASE*100:.1f}% 到 {MFU_OPT5*100:.1f}%，增加 {(MFU_OPT5-MFU_BASE)*100:.1f} 个百分点。",
+         f"优化 5：梯度同步铺在整段反向里。同步独占带宽时间 {SYNC_160:.2f} s，反向 CP/EP 加反向参数汇聚的链路占用 {SYNC_TRAFFIC_OPT5:.2f} s，争抢后同步完成 {SYNC_DONE_OPT5:.2f} s。反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT5:.2f} s，尾部 {TAIL_OPT4*1e3:.0f} ms。反向 CP/EP 露出按均分带宽计，为 {BWD_COMM_OPT5*1e3:.0f} ms。\n"
+         f"优化 6：参数面 200 GB/s × 95% = {BW_CM/1e9:.0f} GB/s，同步独占时间 {SYNC_190:.2f} s，加上反向链路占用后完成 {SYNC_DONE_OPT6:.2f} s，仍短于反向墙钟，一步时间和 MFU 与优化 5 相同。从基线 {MFU_BASE*100:.1f}% 到 {MFU_OPT5*100:.1f}%，增加 {(MFU_OPT5-MFU_BASE)*100:.1f} 个百分点。",
          11)
 
     def exposed_parts(bw_d2d, ag_on_d2d):
@@ -1313,10 +1335,10 @@ def build():
         ["CSA 反向未盖住", f"窗口 {2*LAST_ATTN_CSA*1e3:.1f} ms，同步加预取 {CSA_BWD_NEED*1e3:.1f} ms，差额乘 30 层", f"{EXPOSE_CSA*1e3:.0f} ms"],
         ["步首参数汇聚", "嵌入权重汇聚，加上第 1 层 attention 汇聚超出嵌入前向的部分", f"{EXPOSE_START*1e3:.0f} ms"],
         ["步尾梯度同步", "第 1 层 attention 同步超出嵌入反向的部分，加上嵌入梯度同步", f"{EXPOSE_END*1e3:.0f} ms"],
-        ["前向 CP/EP", f"第 1 层 CP 汇聚 {CP_CSA_BASE*1e3:.1f} ms，加每层 EP 首尾两段", f"{FWD_COMM_BASE*1e3:.0f} ms"],
+        ["前向 CP/EP", f"第 1 层 CP 汇聚 {CP_CSA_BASE*1e3:.1f} ms，加每层 EP 首尾两段。MoE 窗口内 EP 中间段、下一层 CP 和 attention 汇聚共用带宽，基线 CSA 窗口 {cp_gather_shared(CSA_KV_BYTES, False, BW_IN, BW_OUT, False, ep_middle_bytes())*1e3:.1f} ms，短于 MoE {LAST_MOE*1e3:.1f} ms", f"{FWD_COMM_BASE*1e3:.0f} ms"],
         ["反向 CP/EP", "每层 EP 首尾两段；attention 窗口溢出期间与梯度同步均分带宽；第 1 层 CP 超出嵌入反向的部分", f"{BWD_COMM_BASE*1e3:.0f} ms"],
         ["重计算再通信", "全重计算再做一遍前向 CP/EP；只重算 MoE 时再做一遍前向 EP", f"{RECOMP_BASE*1e3:.0f} ms"],
-        ["优化 5 同步尾部", f"同步独占 {SYNC_160:.2f} s + CP/EP 链路 {SYNC_TRAFFIC_OPT5:.2f} s = {SYNC_DONE_OPT5:.2f} s，反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT5:.2f} s，超出部分", f"{TAIL_OPT4*1e3:.0f} ms"],
+        ["优化 5 同步尾部", f"同步独占 {SYNC_160:.2f} s + 反向 CP/EP 和参数汇聚 {SYNC_TRAFFIC_OPT5:.2f} s = {SYNC_DONE_OPT5:.2f} s，反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT5:.2f} s，超出部分", f"{TAIL_OPT4*1e3:.0f} ms"],
     ]
     table(s, 0.18, 2.32, 12.96, 2.28, how, [2.15, 8.55, 2.26], 8)
 

@@ -434,7 +434,7 @@ def ep_chunk_ends(ep):
     return ep / EP_CHUNKS
 
 
-def cp_ep_comm(bw_d2d, bw_param, ag_on_d2d=False):
+def cp_ep_comm(bw_d2d, bw_param, ag_on_d2d=False, bw_d2d_bwd=None, bw_param_bwd=None):
     ep = ep_layer_time(bw_d2d)
     # Layer 1 compressed KV exists only after this layer's projection, so that gather stays exposed.
     csa_g = cp_gather_time(CSA_KV_BYTES, bw_d2d, bw_param)
@@ -453,15 +453,29 @@ def cp_ep_comm(bw_d2d, bw_param, ag_on_d2d=False):
         tail = max(0.0, middle + nxt - LAST_MOE)
         fwd += ends + tail
         ep_fwd += ends + max(0.0, middle - LAST_MOE)
-    # Backward is split into input-gradient and weight-gradient work. Activation-gradient
-    # communication overlaps the weight-gradient GEMMs, which do not feed the previous layer.
-    csa_b = cp_gather_time(CSA_KV_BYTES, bw_d2d, bw_param)
-    hca_b = cp_gather_time(HCA_KV_BYTES, bw_d2d, bw_param)
-    bwd_ep = L * max(0.0, ep - LAST_MOE)
-    bwd_cp = 0.0
+    # Backward EP carries activation gradients. Combine-bwd waits for the expert input gradient,
+    # and dispatch-bwd must finish before the previous layer. Only the middle chunks overlap
+    # this layer's MoE backward compute. The first and last chunks stay on the critical path.
+    bw_d2d_bwd = bw_d2d if bw_d2d_bwd is None else bw_d2d_bwd
+    bw_param_bwd = bw_param if bw_param_bwd is None else bw_param_bwd
+    ep_b = ep_layer_time(bw_d2d_bwd)
+    bwd_ep = 0.0
     for layer in range(1, L + 1):
-        window = LAST["t_hca"] if layer_is_hca(layer) else LAST["t_csa"]
+        ends = ep_chunk_ends(ep_b)
+        middle = ep_b - ends
+        bwd_ep += ends + max(0.0, middle - 2 * LAST_MOE)
+    # Last-rank CP backward sends dKV for earlier ranks. That send does not feed this rank's dX,
+    # so it overlaps the next earlier layer's backward compute. Layer 1 only has embedding backward left.
+    csa_b = cp_gather_time(CSA_KV_BYTES, bw_d2d_bwd, bw_param_bwd)
+    hca_b = cp_gather_time(HCA_KV_BYTES, bw_d2d_bwd, bw_param_bwd)
+    bwd_cp = 0.0
+    for layer in range(L, 0, -1):
         gather = hca_b if layer_is_hca(layer) else csa_b
+        if layer == 1:
+            window = T_EMBED_BWD
+        else:
+            prev = layer - 1
+            window = 2 * LAST_MOE + 2 * (LAST_ATTN_HCA if layer_is_hca(prev) else LAST_ATTN_CSA)
         bwd_cp += max(0.0, gather - window)
     bwd = bwd_ep + bwd_cp
     return fwd, bwd, ep, csa_g, hca_g, ep_fwd
@@ -647,14 +661,29 @@ def grad_sync_time(bw_param, bw_d2d=None):
     return moe + attn + emb, ar
 
 
+def bwd_cp_ep_traffic(bw_d2d, bw_param):
+    # Bytes still cross the planes even when the transfer overlaps compute.
+    ep = L * ep_layer_time(bw_d2d)
+    cp = 0.0
+    for layer in range(1, L + 1):
+        kv = HCA_KV_BYTES if layer_is_hca(layer) else CSA_KV_BYTES
+        cp += cp_gather_time(kv, bw_d2d, bw_param)
+    return ep + cp
+
+
 def pipe_step(bw_param, bw_d2d=None):
     bw_d2d = BW_D2D80 if bw_d2d is None else bw_d2d
     sync, ar = grad_sync_time(bw_param, bw_d2d)
     start = AG_EMB / bw_d2d + max(0.0, AG_ATTN_CSA / bw_d2d - T_EMBED_FWD)
-    fwd_comm, bwd_comm, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, BW_OUT, True)
+    fwd_comm, _, _, _, _, _ = cp_ep_comm(BW_CACHE_SHARE, BW_OUT, True)
+    # Opt 5 keeps gradient sync in flight across backward, so CP/EP share both planes with it.
+    _, bwd_comm, _, _, _, _ = cp_ep_comm(
+        BW_CACHE_SHARE, BW_OUT, True, BW_CACHE_SHARE / 2, BW_OUT / 2
+    )
     bwd_wall = BWD_COMPUTE + bwd_comm
-    # Gradient sync overlaps backward compute and CP/EP communication. The tail is the uncovered sync.
-    tail = max(0.0, sync - bwd_wall)
+    traffic = bwd_cp_ep_traffic(BW_CACHE_SHARE, BW_OUT)
+    # Equal share: the planes must carry sync bytes and backward CP/EP bytes.
+    tail = max(0.0, sync + traffic - bwd_wall)
     step = FWD_COMPUTE + fwd_comm + bwd_wall + tail + start
     return step, MODEL / (PEAK * step), sync, ar, tail
 
@@ -664,6 +693,9 @@ SYNC_160, AR_160 = grad_sync_time(BW_OUT, BW_CACHE_FSDP)
 SYNC_190, AR_190 = grad_sync_time(BW_CM, BW_CACHE_FSDP)
 STEP_OPT4, MFU_OPT4, _, _, TAIL_OPT4 = pipe_step(BW_OUT, BW_CACHE_FSDP)
 STEP_OPT5, MFU_OPT5, _, _, TAIL_OPT5 = pipe_step(BW_CM, BW_CACHE_FSDP)
+_, BWD_COMM_OPT5, _, _, _, _ = cp_ep_comm(
+    BW_CACHE_SHARE, BW_OUT, True, BW_CACHE_SHARE / 2, BW_OUT / 2
+)
 
 
 def rgb(value):
@@ -1085,7 +1117,7 @@ def build():
          f"基线到优化 3 的参数预取按层次化计算：跨超节点取远端分片，超节点内走 D2D 广播。MoE 汇聚 {AG_MOE_HIER*1e3:.2f} ms，不再按整段 {AG_MOE/BW_OUT*1e3:.1f} ms 走参数面。\n"
          f"MoE 反向同步同样层次化，合计 {MOE_SYNC*1e3:.1f} ms。反向窗口里，跨超节点同步和层次化预取的参数面一段并发均分，合计 {HCA_BWD_NEED*1e3:.1f} ms。HCA attention 反向 {2*LAST_ATTN_HCA*1e3:.1f} ms，31 层露出 {EXPOSE_HCA*1e3:.1f} ms。CSA 反向 {2*LAST_ATTN_CSA*1e3:.1f} ms，30 层露出 {EXPOSE_CSA*1e3:.1f} ms。\n"
          f"步首露出 {EXPOSE_START*1e3:.1f} ms，步尾露出 {EXPOSE_END*1e3:.1f} ms。集群一步露出的 FSDP 通信合计 {EXPOSED*1e3:.1f} ms。末层完整权重约 {gb(GATHER+AG_EMB):.2f} GB，放在 24 GB 预留里。\n"
-         f"第 1 层 CSA 的 CP 汇聚 {CP_CSA_BASE*1e3:.1f} ms，投影之后才能发出，留在临界路径。其后各层 CP 汇聚放到上一层 MoE {LAST_MOE*1e3:.1f} ms 里，并与下一层 attention 预取共用窗口。EP 每层 {EP_BASE*1e3:.2f} ms，按 {EP_CHUNKS} 段切分，中间段与另一段 MoE 重叠，每层露出首段 Dispatch 和末段 Combine {EP_BASE/EP_CHUNKS*1e3:.2f} ms。反向通信与权重梯度计算重叠。前向露出 {FWD_COMM_BASE*1e3:.0f} ms，反向露出 {BWD_COMM_BASE*1e3:.0f} ms。",
+         f"第 1 层 CSA 的 CP 汇聚 {CP_CSA_BASE*1e3:.1f} ms，投影之后才能发出，留在临界路径。其后各层 CP 汇聚放到上一层 MoE {LAST_MOE*1e3:.1f} ms 里，并与下一层 attention 预取共用窗口。EP 每层 {EP_BASE*1e3:.2f} ms，按 {EP_CHUNKS} 段切分，中间段与另一段 MoE 重叠，每层露出首段 Dispatch 和末段 Combine {EP_BASE/EP_CHUNKS*1e3:.2f} ms。反向 EP 同样按 2 段，首段 Combine 反向和末段 Dispatch 反向留在临界路径。前向露出 {FWD_COMM_BASE*1e3:.0f} ms，反向露出 {BWD_COMM_BASE*1e3:.0f} ms。",
          11)
 
     s = prs.slides.add_slide(blank)
@@ -1101,7 +1133,7 @@ def build():
         ["峰值窗口", "单层字节 / 该算子反向时间", "反向按前向 2 倍"],
         ["FSDP 精度", "AllGather 用 FP16 参数，ReduceScatter 用 FP32 梯度", "若梯度也按 FP16 同步，RS 字节减半"],
         ["FSDP 次数", "每层前向两次 AG，反向两次 AG，反向再按单元 RS", "前向释放完整权重后，反向必须再汇聚"],
-        ["CP/EP 通信", f"末段卡前向露出 {FWD_COMM_BASE*1e3:.0f} ms，反向露出 {BWD_COMM_BASE*1e3:.0f} ms", "CP 在上一层 MoE 预取；EP 按 2 段与计算重叠；反向与权重梯度重叠"],
+        ["CP/EP 通信", f"末段卡前向露出 {FWD_COMM_BASE*1e3:.0f} ms，反向露出 {BWD_COMM_BASE*1e3:.0f} ms", "前向和反向 EP 都按 2 段；反向 CP 与更前层反向重叠；优化 5 起与梯度同步均分带宽"],
         ["FSDP 掩盖", f"按 attention 与 MoE 窗口分别比较；末段卡露出 {EXPOSED*1e3:.0f} ms", "HCA attention 反向短于 MoE 同步加预取"],
         ["未计入", "Muon、mHC 墙钟、主机下发、尾延迟", "实际 MFU 会低于规划值"],
         ["DRAM 容量", "题目未给上限", f"全保留要求单卡 DRAM 至少 {gb(OFF_ALL):.0f} GB"],
@@ -1221,7 +1253,7 @@ def build():
          f"基线：参数面 200 GB/s × 70% = {BW_OUT/1e9:.0f} GB/s，D2D 3600 GB/s × 70% = {BW_IN/1e9:.0f} GB/s。同一窗口内并发通信均分该平面带宽。一步时间计入末段卡露出的 EP 和 CP：CP 在上一层 MoE 预取，EP 按 2 段与计算重叠。\n"
          f"优化 2：cache 路径并发均分后 {BW_CACHE_SHARE/1e9:.0f} GB/s，高于 HCA 分数峰值 {PEAK_HCA/1e9:.0f} GB/s，激活全保留。\n"
          f"优化 3：内存池 3600 GB/s / 8 × 70% = {BW_POOL/1e9:.0f} GB/s，并发均分后 {BW_POOL_SHARE/1e9:.0f} GB/s，低于 HCA 分数和 MoE 中间量峰值，这两项重算。集合通信侧 D2D 均分后 {BW_POOL_FSDP/1e9:.0f} GB/s。\n"
-         f"优化 5：梯度同步与反向计算及 CP/EP 通信重叠。参数面仍按 {BW_OUT/1e9:.0f} GB/s。同步 {SYNC_160:.2f} s，反向墙钟 {BWD_COMPUTE+BWD_COMM_BUS:.2f} s，尾部 {TAIL_OPT4*1e3:.0f} ms。\n"
+         f"优化 5：梯度同步铺在整段反向里，与反向 CP/EP 均分 D2D 和参数面。参数面仍按 {BW_OUT/1e9:.0f} GB/s。同步 {SYNC_160:.2f} s，反向露出的 CP/EP {BWD_COMM_OPT5*1e3:.0f} ms，反向墙钟 {BWD_COMPUTE+BWD_COMM_OPT5:.2f} s，尾部 {TAIL_OPT4*1e3:.0f} ms。\n"
          f"优化 6：参数面 200 GB/s × 95% = {BW_CM/1e9:.0f} GB/s，同步 {SYNC_190:.2f} s，仍短于反向墙钟，一步时间和 MFU 与优化 5 相同。从基线 {MFU_BASE*100:.1f}% 到 {MFU_OPT5*100:.1f}%，增加 {(MFU_OPT5-MFU_BASE)*100:.1f} 个百分点。",
          11)
 
@@ -1247,8 +1279,8 @@ def build():
         ("优化2", STEP_OPT2, with_cp_ep(exposed_parts(BW_CACHE_FSDP, False), FWD_COMM_CACHE, BWD_COMM_CACHE)),
         ("优化3", STEP_POOL, with_recompute(with_cp_ep(exposed_parts(BW_POOL_FSDP, False), FWD_COMM_POOL, BWD_COMM_POOL), RECOMP_POOL)),
         ("优化4", STEP_OPT3, with_cp_ep(exposed_parts(BW_CACHE_FSDP, True), FWD_COMM_BUS, BWD_COMM_BUS)),
-        ("优化5", STEP_OPT4, {"CP/EP 通信": FWD_COMM_BUS + BWD_COMM_BUS, "同步尾部": TAIL_OPT4, "步首汇聚": start_bus}),
-        ("优化6", STEP_OPT5, {"CP/EP 通信": FWD_COMM_BUS + BWD_COMM_BUS, "同步尾部": TAIL_OPT5, "步首汇聚": start_bus}),
+        ("优化5", STEP_OPT4, {"CP/EP 通信": FWD_COMM_BUS + BWD_COMM_OPT5, "同步尾部": TAIL_OPT4, "步首汇聚": start_bus}),
+        ("优化6", STEP_OPT5, {"CP/EP 通信": FWD_COMM_BUS + BWD_COMM_OPT5, "同步尾部": TAIL_OPT5, "步首汇聚": start_bus}),
     ]
 
     s = prs.slides.add_slide(blank)

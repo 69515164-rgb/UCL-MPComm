@@ -266,11 +266,11 @@ def build():
     chip(s, 6.4, 4.92, 2.5, 0.38, "路由 L2", NAVY, WHITE, 11)
     chip(s, 9.05, 4.92, 2.2, 0.38, "收尾 GEMM", NAVY, WHITE, 11)
     chip(s, 1.3, 5.46, 2.5, 0.38, "元数据", RED, WHITE, 11)
-    chip(s, 3.95, 5.46, 3.3, 0.38, "FP4 权重展开", GOLD, WHITE, 11)
-    chip(s, 7.4, 5.46, 3.5, 0.38, "提前归约", TEAL, WHITE, 11)
+    chip(s, 3.95, 5.46, 5.4, 0.38, "路由 FP4 展开到 L1B，K 循环里提前归约", GOLD, WHITE, 11)
+    chip(s, 9.5, 5.46, 3.1, 0.38, "尾归约", TEAL, WHITE, 11)
     chip(s, 2.5, 6.0, 6.3, 0.38, "同一循环交错：拉取、SwiGLU、回推", GOLD, WHITE, 11)
     chip(s, 8.95, 6.0, 3.65, 0.38, "尾归约，收到最后一块后结束", TEAL, WHITE, 11)
-    text(s, 1.2, 6.5, 11.6, 0.5, "示意大批量默认顺序，按源码依赖排列。AIV1 在同一循环里交错推进拉取、epilogue 和回推，色块是职责划分。共享专家不依赖路由元数据。", size=12, color=INK)
+    text(s, 1.2, 6.5, 11.6, 0.5, "示意大批量默认顺序。AIV0 只展开路由专家的 FP4 权重并写入 L1B，AIC 做路由 GEMM 前要等这块权重。共享专家权重由 AIC 直接读取。", size=12, color=INK)
 
     # 6 resources
     s = prs.slides.add_slide(blank)
@@ -374,12 +374,12 @@ def build():
     chip(s, 3.50, 1.54, 6.40, 0.26, "路由 Linear1 / Linear2，等块就绪", NAVY, WHITE, 10)
     chip(s, 10.00, 1.54, 2.80, 0.26, "收尾 GEMM", NAVY, WHITE, 10)
     chip(s, 1.22, 1.88, 2.20, 0.26, "元数据", RED, WHITE, 10)
-    chip(s, 3.50, 1.88, 6.40, 0.26, "FP4 展开；大批量时 K 循环里提前归约", GOLD, WHITE, 10)
+    chip(s, 3.50, 1.88, 6.40, 0.26, "路由 FP4 展开到 L1B，供 AIC 做路由 GEMM", GOLD, WHITE, 10)
     chip(s, 10.00, 1.88, 2.80, 0.26, "尾归约", TEAL, WHITE, 10)
     chip(s, 1.22, 2.22, 2.20, 0.26, "等元数据", "8A93A0", WHITE, 10)
     chip(s, 3.50, 2.22, 6.40, 0.26, "同一循环交错：拉取、SwiGLU、回推", GOLD, WHITE, 10)
     chip(s, 10.00, 2.22, 2.80, 0.26, "尾归约", TEAL, WHITE, 10)
-    text(s, 1.14, 2.54, 11.7, 0.22, "AIV1 每轮先推进 epilogue，再推进拉取和回推。源码写明拉取、回推与 epilogue 就绪相互独立。大批量每步拉或推 2 行。", size=11, color=MUTED)
+    text(s, 1.14, 2.54, 11.7, 0.22, "AIV0 在元数据完成后持续做路由 FP4 展开。大批量时，展开的每个 K 块之后插入一次提前归约。AIV1 每轮交错推进 epilogue、拉取和回推。", size=11, color=MUTED)
 
     benefits = [
         ("1  占核", "32 个 AIV1 同时承担 SwiGLU 和远端读写。通信和计算共用这些核。", "CCU 接走远端读写后，AIV1 的发射时间留给 epilogue 和归约。"),
@@ -405,7 +405,7 @@ def build():
     text(s, 0.38, 5.94, 0.9, 0.28, "假设", size=11, bold=True, color=TEAL, anchor=MSO_ANCHOR.MIDDLE)
     rect(s, 1.30, 5.94, 8.70, 0.30, GRAY_BG)
     chip(s, 1.34, 5.96, 3.40, 0.26, "CCU 独立维持远端在途", TEAL, WHITE, 10)
-    chip(s, 4.82, 5.96, 5.10, 0.26, "AIV1 只做本地 epilogue 和归约", TEAL, WHITE, 10)
+    chip(s, 4.82, 5.96, 5.10, 0.26, "AIV0 继续 FP4 展开，AIV1 做本地计算", TEAL, WHITE, 10)
     rect(s, 10.08, 5.94, 2.62, 0.30, "F8E8E8")
     text(s, 10.08, 5.94, 2.62, 0.30, "等待段可缩短", size=12, bold=True, color=RED, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
     text(s, 0.38, 6.36, 12.5, 0.64, "CCU 的收益来自减少 AIV1 上的共享，当前核里已经存在的通算重叠继续保留。\n完成时刻能前移多少，取决于这段共享造成的等待。仓内没有分段实测，这里不写成微秒。", size=12, color=INK)
@@ -413,15 +413,15 @@ def build():
     # 10 why
     s = prs.slides.add_slide(blank)
     rect(s, 0, 0, SLIDE_W, SLIDE_H, WHITE)
-    chrome(s, 10, total, "哪一段时间能减少，原因是什么", "收益来自把远端读写从 AIV 挪到 CCU，GEMM 与 SwiGLU 的计算量保持不变")
+    chrome(s, 10, total, "哪一段时间能减少，原因是什么", "远端读写可以交给 CCU。AIV0 的路由 FP4 展开、AIC 的 GEMM、AIV1 的 SwiGLU 都还在")
     headers = ["时间段", "当前实现", "CCU 接手后", "能否缩短", "原因"]
     rows = [
         ("元数据", "AIV0 本地计数，并写对端、轮询", "AIV0 只做本地计数前缀，CCU 做远端写和等待", "能", "AIV0 更早进入 FP4 展开，路由 GEMM 少等 AIV"),
         ("Dispatch 拉取", "AIV1 与 epilogue 交错，经 UB 读对端", "CCU 读对端写入环缓", "等待可缩短", "拉取不再和 SwiGLU 共用 AIV1 的 MTE 与 UB"),
         ("Combine 回推", "AIV1 与 epilogue 交错，经 UB 写回源卡", "CCU 写回源卡", "等待可缩短", "回推不再和 epilogue、归约共用 AIV1 管道"),
-        ("尾归约", "大批量在拉取完成后的间隙里提前做", "更多归约可提前完成", "尾段可变短", "归约少和远端读写抢 AIV1"),
-        ("AIC 空等", "等块输入或权重就绪", "仍等数据和权重就绪", "等待可缩短", "AIV1 少被远端读写占住发射和管道"),
-        ("GEMM / SwiGLU", "AIC 与 AIV 计算", "仍由 AIC 与 AIV 计算", "计算量不变", "CCU 只承担内存语义"),
+        ("尾归约", "大批量：AIV0 在 FP4 的 K 循环里归约；AIV1 在拉取完成后归约", "更多归约可提前完成", "尾段可变短", "AIV0 的 FP4 展开和提前归约保持不变"),
+        ("AIC 空等", "路由 GEMM 等 AIV1 拉取，也等 AIV0 交出 FP8 权重", "仍等 token 和 L1B 权重就绪", "等待可缩短", "拉取离开 AIV1 后，输入侧等待可以缩短；权重仍由 AIV0 展开"),
+        ("FP4 展开 / GEMM / SwiGLU", "AIV0 展开路由 FP4；AIC 做 GEMM；AIV1 做 SwiGLU", "这三项仍由原来的核完成", "计算量不变", "CCU 只接远端读写，路由 GEMM 仍等 AIV0 交出 L1B"),
         ("链路传输", "UBMEM 读写对端内存", "仍是 UBMEM 读写", "按原量级保留", "物理搬运仍在；仓内无 CCU 实测"),
     ]
     col_w = [1.7, 2.7, 2.55, 1.7, 3.75]
@@ -438,7 +438,7 @@ def build():
         for c, (w, val) in enumerate(zip(col_w, row)):
             text(s, xx + 0.06, y, w - 0.1, rh, val, size=10, bold=(c == 0 or c == 3), color=INK, anchor=MSO_ANCHOR.MIDDLE)
             xx += w
-    text(s, 0.38, 6.62, 12.5, 0.42, "源码依据：AIV1 每轮调用 epilogue、dispatch pull 和 combine push，后两者与 epilogue 就绪相互独立。AIV0 先做元数据，再在权重展开的 K 循环里做提前归约。", size=12, color=MUTED)
+    text(s, 0.38, 6.62, 12.5, 0.42, "源码依据：AIV0 跳过共享专家任务，只把路由 FP4 权重展开成 FP8 写入 L1B。AIV1 每轮交错推进 epilogue、拉取和回推。大批量时 AIV0 在每个 K 块后做提前归约。", size=12, color=MUTED)
 
     prs.save(OUT)
     print(OUT)

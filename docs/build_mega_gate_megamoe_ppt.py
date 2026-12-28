@@ -41,11 +41,11 @@ def set_font(run, size, bold, color):
         el.set("typeface", FONT)
 
 
-def text(slide, x, y, w, h, value, size=12, bold=False, color=INK, align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP):
+def text(slide, x, y, w, h, value, size=12, bold=False, color=INK, align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP, wrap=True):
     box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
     frame = box.text_frame
     frame.clear()
-    frame.word_wrap = True
+    frame.word_wrap = wrap
     frame.vertical_anchor = anchor
     for margin in ("margin_left", "margin_right", "margin_top", "margin_bottom"):
         setattr(frame, margin, Emu(0))
@@ -359,106 +359,114 @@ def build():
     # 9 timing compare
     s = prs.slides.add_slide(blank)
     rect(s, 0, 0, SLIDE_W, SLIDE_H, WHITE)
-    chrome(s, 9, total, "AS IS 与 TO BE 时序：泳道对准依赖", "两边都按同一依赖顺序推进。TO BE 去掉等待后，后续阶段整体前移。图按大批量一块路由计算")
+    chrome(s, 9, total, "AS IS 与 TO BE 时序：同一时间轴", "Dispatch 拉 FP8，Combine 回推 BF16，回推宽度是拉取的 2 倍。图按大批量两块路由计算")
 
-    headers_x = [1.12, 2.42, 3.72, 5.52, 7.02, 8.32, 9.62, 10.92]
-    headers_w = [1.24, 1.24, 1.74, 1.44, 1.24, 1.24, 1.24, 1.48]
-    headers = [
-        ("共享 L1", TEAL),
-        ("Dispatch 元数据", RED),
-        ("L2 / Dispatch / FP4", GOLD),
-        ("等首块就绪", GOLD),
-        ("Linear1", NAVY),
-        ("SwiGLU", GOLD),
-        ("Linear2", NAVY),
-        ("Combine", TEAL),
-    ]
-    text(s, 0.22, 0.96, 0.86, 0.36, "依赖", size=11, bold=True, color=NAVY, anchor=MSO_ANCHOR.MIDDLE)
-    for x, w, (label, fill) in zip(headers_x, headers_w, headers):
-        chip(s, x, 0.96, w, 0.32, label, fill, WHITE, 9)
-    text(s, 1.12, 1.30, 11.3, 0.18, "共享 L1 不依赖元数据。元数据完成后，共享 L2、Dispatch、FP4 展开同时开始。Linear1 要等 Dispatch 和首个 L1B 权重都就绪。", size=10, color=MUTED)
+    t0 = 1.16
+    d_w, c_w = 1.00, 2.00
+    l1_w, sw_w, l2_w = 0.82, 0.40, 0.82
+    text(s, 0.22, 0.90, 8.6, 0.20, "同一时间轴。每个远端 token 按 hidden×3 字节计：FP8 拉取 1 份，BF16 回推 2 份。", size=10, color=MUTED)
+    chip(s, 8.90, 0.88, d_w, 0.22, "Dispatch = 1", RED, WHITE, 8)
+    chip(s, 9.96, 0.88, c_w, 0.22, "Combine 回推 = 2", RED, WHITE, 8)
 
     def lane(y, name, h, end):
-        text(s, 0.22, y, 0.86, h, name, size=10, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
-        rect(s, 1.10, y, end - 1.10, h, GRAY_BG)
+        text(s, 0.18, y, 0.94, h, name, size=10, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
+        rect(s, 1.12, y, end - 1.12, h, GRAY_BG)
 
-    def put(i, y, label, fill, w=None, size=9):
-        chip(s, headers_x[i], y, headers_w[i] if w is None else w, 0.22, label, fill, WHITE, size)
+    def bar(t, y, dur, label, fill, size=8):
+        rrect(s, t0 + t, y, max(dur - 0.03, 0.08), 0.22, fill)
+        text(s, t0 + t + 0.02, y, max(dur - 0.06, 0.06), 0.22, label, size=size, bold=True, color=WHITE, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE, wrap=False)
 
-    text(s, 0.22, 1.50, 3.2, 0.18, "AS IS", size=12, bold=True, color=RED)
-    as_end = 12.46
-    lane(1.70, "AIC", 0.26, as_end)
-    lane(2.00, "AIV0", 0.26, as_end)
-    lane(2.30, "AIV1", 0.42, as_end)
-    put(0, 1.72, "共享 L1", TEAL)
-    put(1, 1.72, "等元数据", GOLD)
-    put(2, 1.72, "共享 L2", TEAL)
-    put(3, 1.72, "等 Dispatch/L1B", GOLD)
-    put(4, 1.72, "Linear1", NAVY)
-    put(6, 1.72, "Linear2", NAVY)
-    put(0, 2.02, "Dispatch 元数据", RED, w=headers_w[0] + 0.06 + headers_w[1])
-    chip(s, headers_x[2], 2.02, headers_x[6] + headers_w[6] - headers_x[2], 0.22, "FP4 展开到 L1B，直到路由 GEMM 结束", GOLD, WHITE, 9)
-    put(7, 2.02, "Combine 归约", TEAL)
-    put(0, 2.32, "共享 SwiGLU", GOLD)
-    put(1, 2.32, "等元数据", "8A93A0")
-    put(2, 2.32, "Dispatch", RED, w=headers_w[2] + 0.06 + headers_w[3])
-    put(5, 2.32, "SwiGLU", GOLD)
-    put(6, 2.54, "Combine 回推", RED)
-    put(7, 2.54, "归约+RMSNorm", TEAL)
-    rect(s, as_end, 1.70, 0.03, 1.02, RED)
-    text(s, 11.15, 2.74, 1.28, 0.16, "AS IS 完成", size=10, bold=True, color=RED, align=PP_ALIGN.RIGHT)
+    # AS IS schedule, times in inches from t0. AIV1 serializes SwiGLU, Dispatch, Combine.
+    as_end_t = 10.32
+    as_end = t0 + as_end_t
+    text(s, 0.22, 1.36, 4.4, 0.18, "AS IS", size=12, bold=True, color=RED)
+    lane(1.56, "AIC", 0.26, as_end)
+    lane(1.86, "AIV0", 0.26, as_end)
+    lane(2.16, "AIV1", 0.26, as_end)
+    bar(0.00, 1.58, 0.64, "共享 L1", TEAL)
+    bar(0.64, 1.58, 0.40, "等SwiGLU", GOLD, 7)
+    bar(1.04, 1.58, 0.60, "共享 L2", TEAL)
+    bar(1.64, 1.58, 0.40, "等拉取0", GOLD, 7)
+    bar(2.04, 1.58, l1_w, "Linear1-0", NAVY, 7)
+    bar(2.86, 1.58, 0.40, "等SwiGLU", GOLD, 7)
+    bar(3.26, 1.58, l2_w, "Linear2-0", NAVY, 7)
+    bar(4.08, 1.58, 0.18, "等", GOLD, 7)
+    bar(4.26, 1.58, l1_w, "Linear1-1", NAVY, 7)
+    bar(5.08, 1.58, 1.58, "等 SwiGLU1", GOLD, 8)
+    bar(6.66, 1.58, l2_w, "Linear2-1", NAVY, 7)
+    bar(0.00, 1.88, 0.64, "元数据", RED, 8)
+    bar(0.64, 1.88, 6.84, "FP4 展开到 L1B，直到路由 GEMM 结束", GOLD, 8)
+    bar(9.48, 1.88, 0.48, "归约", TEAL)
+    bar(0.64, 2.18, 0.40, "SwiGLU", GOLD, 7)
+    bar(1.04, 2.18, d_w, "Dispatch0", RED, 8)
+    bar(2.86, 2.18, sw_w, "SwiGLU0", GOLD, 7)
+    bar(3.26, 2.18, d_w, "Dispatch1", RED, 8)
+    bar(4.26, 2.18, c_w, "Combine 回推0", RED, 8)
+    bar(6.26, 2.18, sw_w, "SwiGLU1", GOLD, 7)
+    bar(7.48, 2.18, c_w, "Combine 回推1", RED, 8)
+    bar(9.48, 2.18, 0.48, "归约", TEAL)
+    bar(9.96, 2.18, 0.36, "RMS", GOLD, 7)
+    rect(s, as_end, 1.56, 0.03, 0.86, RED)
+    text(s, as_end + 0.06, 2.42, 1.20, 0.16, "AS IS 完成", size=10, bold=True, color=RED)
 
-    text(s, 0.22, 2.92, 5.8, 0.18, "TO BE    CCU 支持 UB MEM", size=12, bold=True, color=TEAL)
-    shift = 1.50
-    tb_end = 11.64
-    lane(3.12, "CCU", 0.26, as_end)
-    lane(3.42, "AIC", 0.26, as_end)
-    lane(3.72, "AIV0", 0.26, as_end)
-    lane(4.02, "AIV1", 0.26, as_end)
-    put(1, 3.14, "Dispatch 元数据", RED)
-    put(2, 3.14, "Dispatch", RED)
-    chip(s, headers_x[7] - shift, 3.14, 0.62, 0.22, "回推", RED, WHITE, 9)
-    chip(s, headers_x[7] - shift + 0.66, 3.14, 0.78, 0.22, "归约", TEAL, WHITE, 9)
-    put(0, 3.44, "共享 L1", TEAL)
-    put(1, 3.44, "等元数据", GOLD)
-    put(2, 3.44, "共享 L2", TEAL)
-    chip(s, headers_x[4] - shift, 3.44, headers_w[4], 0.22, "Linear1", NAVY, WHITE, 9)
-    chip(s, headers_x[6] - shift, 3.44, headers_w[6], 0.22, "Linear2", NAVY, WHITE, 9)
-    put(1, 3.74, "本地前缀", GOLD)
-    chip(s, headers_x[2], 3.74, headers_x[6] - shift + headers_w[6] - headers_x[2], 0.22, "FP4 展开到 L1B，直到路由 GEMM 结束", GOLD, WHITE, 9)
-    put(0, 4.04, "共享 SwiGLU", GOLD)
-    chip(s, headers_x[5] - shift, 4.04, headers_w[5], 0.22, "SwiGLU", GOLD, WHITE, 9)
-    chip(s, headers_x[7] - shift + 1.48, 4.04, 0.70, 0.22, "RMSNorm", GOLD, WHITE, 9)
-    rect(s, tb_end, 3.12, 0.03, 1.16, TEAL)
-    rect(s, as_end, 3.12, 0.03, 1.16, RED)
-    rect(s, tb_end, 4.32, as_end - tb_end, 0.22, "F8E8E8")
-    text(s, tb_end, 4.32, as_end - tb_end, 0.22, "端到端缩短", size=10, bold=True, color=RED, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
-    text(s, 9.20, 4.32, 1.68, 0.22, "TO BE 完成", size=10, bold=True, color=TEAL, align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.MIDDLE)
+    # TO BE: CCU keeps the same Dispatch and Combine widths; AIV1 only does SwiGLU / RMSNorm.
+    tb_end_t = 9.12
+    tb_end = t0 + tb_end_t
+    text(s, 0.22, 2.64, 5.6, 0.18, "TO BE    CCU 支持 UB MEM", size=12, bold=True, color=TEAL)
+    lane(2.84, "CCU", 0.26, as_end)
+    lane(3.14, "AIC", 0.26, as_end)
+    lane(3.44, "AIV0", 0.26, as_end)
+    lane(3.74, "AIV1", 0.26, as_end)
+    bar(0.00, 2.86, 0.64, "元数据", RED, 8)
+    bar(0.64, 2.86, d_w, "Dispatch0", RED, 8)
+    bar(1.64, 2.86, d_w, "Dispatch1", RED, 8)
+    bar(4.28, 2.86, c_w, "Combine 回推0", RED, 8)
+    bar(6.28, 2.86, c_w, "Combine 回推1", RED, 8)
+    bar(8.28, 2.86, 0.48, "归约", TEAL)
+    bar(0.00, 3.16, 0.64, "共享 L1", TEAL)
+    bar(0.64, 3.16, 0.40, "等SwiGLU", GOLD, 7)
+    bar(1.04, 3.16, 0.60, "共享 L2", TEAL)
+    bar(1.64, 3.16, l1_w, "Linear1-0", NAVY, 7)
+    bar(2.46, 3.16, 0.18, "等", GOLD, 7)
+    bar(2.64, 3.16, l1_w, "Linear1-1", NAVY, 7)
+    bar(3.46, 3.16, l2_w, "Linear2-0", NAVY, 7)
+    bar(4.28, 3.16, l2_w, "Linear2-1", NAVY, 7)
+    bar(0.00, 3.46, 0.40, "前缀", GOLD, 7)
+    bar(0.64, 3.46, 4.46, "FP4 展开到 L1B，直到路由 GEMM 结束", GOLD, 8)
+    bar(0.64, 3.76, 0.40, "SwiGLU", GOLD, 7)
+    bar(2.46, 3.76, sw_w, "SwiGLU0", GOLD, 7)
+    bar(3.46, 3.76, sw_w, "SwiGLU1", GOLD, 7)
+    bar(8.76, 3.76, 0.36, "RMS", GOLD, 7)
+    rect(s, tb_end, 2.84, 0.03, 1.16, TEAL)
+    rect(s, as_end, 2.84, 0.03, 1.16, RED)
+    rect(s, tb_end, 4.04, as_end - tb_end, 0.20, "F8E8E8")
+    text(s, tb_end, 4.04, as_end - tb_end, 0.20, "端到端缩短", size=10, bold=True, color=RED, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+    text(s, tb_end - 1.28, 4.04, 1.20, 0.20, "TO BE 完成", size=10, bold=True, color=TEAL, align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.MIDDLE)
 
-    text(s, 0.22, 4.58, 12.7, 0.40, "依赖顺序两边相同：Linear1 等 Dispatch 和 FP4 首块，其后依次是 SwiGLU、Linear2、Combine 回推、Combine 归约。传入 rms_weight 时，AIV 再做 RMSNorm。", size=11, color=INK)
+    text(s, 0.22, 4.28, 12.8, 0.36, "依赖两边相同：Linear1 等对应块 Dispatch 和 FP4 首块；其后是 SwiGLU、Linear2、Combine 回推、归约。传入 rms_weight 时，AIV 再做 RMSNorm。AS IS 里 AIV1 同一时刻只做一件事，所以 Combine 回推会挡住下一块 SwiGLU。", size=11, color=INK)
 
     notes = [
-        ("占核", "AS IS：AIV1 在 Dispatch、SwiGLU、Combine 回推之间切换发射", "TO BE：AIV1 做 SwiGLU；打开 RMSNorm 时再做 RMSNorm"),
+        ("占核", "AS IS：AIV1 依次做 Dispatch、SwiGLU、Combine 回推", "TO BE：AIV1 做 SwiGLU；打开 RMSNorm 时再做 RMSNorm"),
         ("占在途", "AS IS：Dispatch 在途停在 AIV1 的 3 级 UB", "TO BE：CCU 维持 Dispatch 和 Combine 的远端在途"),
         ("访存", "AS IS：远端拷贝和本地计算共用 AIV1 管道", "TO BE：CCU 做 Dispatch、Combine 回推和归约，AIV0 仍展开 FP4"),
     ]
     for i, (title, before, after) in enumerate(notes):
         x = 0.22 + i * 4.34
-        rrect(s, x, 5.06, 4.20, 1.22, WHITE, LINE)
-        text(s, x + 0.10, 5.12, 4.00, 0.22, title, size=12, bold=True, color=NAVY)
-        text(s, x + 0.10, 5.36, 4.00, 0.40, before, size=10, color=INK)
-        text(s, x + 0.10, 5.78, 4.00, 0.40, after, size=10, color=TEAL)
-    text(s, 0.22, 6.38, 12.7, 0.64, "两边都保留 AIV0 的路由 FP4 展开。FP4 读本地权重，Dispatch 读远端 token，元数据完成后可以并行。\nTO BE 由 CCU 做 Combine 归约。RMSNorm 仅在传入 rms_weight 时由 AIV 执行。完成时刻前移，来自 Dispatch 和 Combine 等待缩短。", size=12, color=INK)
+        rrect(s, x, 4.70, 4.20, 1.18, WHITE, LINE)
+        text(s, x + 0.10, 4.76, 4.00, 0.20, title, size=12, bold=True, color=NAVY)
+        text(s, x + 0.10, 4.98, 4.00, 0.38, before, size=10, color=INK)
+        text(s, x + 0.10, 5.38, 4.00, 0.40, after, size=10, color=TEAL)
+    text(s, 0.22, 5.98, 12.8, 0.96, "两边 Dispatch 宽度相同，Combine 回推宽度都是 Dispatch 的 2 倍。完成时刻前移，来自 AIV1 不再被回推占住：下一块 SwiGLU 和 Linear2 可以提前，尾段归约也跟着提前。\n两边都保留 AIV0 的路由 FP4 展开。FP4 读本地权重，Dispatch 读远端 token，元数据完成后可以并行。TO BE 由 CCU 做 Combine 归约。RMSNorm 仅在传入 rms_weight 时由 AIV 执行。", size=12, color=INK)
 
     # 10 why
     s = prs.slides.add_slide(blank)
     rect(s, 0, 0, SLIDE_W, SLIDE_H, WHITE)
-    chrome(s, 10, total, "哪一段时间能减少，原因是什么", "CCU 接手 Dispatch、Combine 回推和 Combine 归约。AIV0 仍做 FP4 展开，AIV 在打开时做 RMSNorm")
+    chrome(s, 10, total, "哪一段时间能减少，原因是什么", "Dispatch 拉 FP8，Combine 回推 BF16，宽度按 1 比 2 保留。能缩短的是 AIV1 被通信占住后的等待")
     headers = ["时间段", "当前实现", "CCU 接手后", "能否缩短", "原因"]
     rows = [
         ("Dispatch 元数据", "AIV0 本地计数，并写对端、轮询", "AIV0 做本地前缀，CCU 做远端写和等待", "能", "AIV0 更早进入 FP4 展开，路由 GEMM 少等 AIV"),
-        ("Dispatch", "AIV1 与 SwiGLU 交错，经 UB 读对端 token", "CCU 读对端写入环缓", "等待可缩短", "Dispatch 与 FP4 展开分属 AIV1 和 AIV0，二者可并行"),
-        ("Combine 回推", "AIV1 与 SwiGLU 交错，经 UB 写回源卡", "CCU 写回源卡", "等待可缩短", "回推离开 AIV1 后，不再和 SwiGLU 共用管道"),
+        ("Dispatch", "AIV1 拉 FP8 token，宽度按载荷计为 1", "CCU 拉同样的 FP8 token", "搬运量不变", "链路字节数不变。缩短的是 AIV1 做 SwiGLU 时，下一块拉取停住的等待"),
+        ("Combine 回推", "AIV1 回推 BF16，宽度是 Dispatch 的 2 倍", "CCU 回推同样的 BF16", "搬运量不变", "回推仍按 2 倍画。离开 AIV1 后，可与后续 SwiGLU、Linear2 重叠"),
         ("Combine 归约", "AIV 等各路到达后，按固定路由顺序求和", "CCU 在各路到达后做求和", "尾段可变短", "归约离开 AIV；仍要等各路结果到达"),
         ("RMSNorm", "传入 rms_weight 时，AIV 在归约后执行", "仍由 AIV 执行", "计算量不变", "RMSNorm 是向量归一化，接在 Combine 归约之后"),
         ("FP4 / GEMM / SwiGLU", "AIV0 展开路由 FP4；AIC 做 GEMM；AIV1 做 SwiGLU", "这三项仍由原来的核完成", "计算量不变", "路由 GEMM 仍等 AIV0 交出 L1B"),

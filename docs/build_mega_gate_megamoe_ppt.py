@@ -365,18 +365,18 @@ def build():
     headers_w = [1.24, 1.24, 1.74, 1.44, 1.24, 1.24, 1.24, 1.48]
     headers = [
         ("共享 L1", TEAL),
-        ("元数据", RED),
-        ("L2 / 拉取 / FP4", GOLD),
+        ("Dispatch 元数据", RED),
+        ("L2 / Dispatch / FP4", GOLD),
         ("等首块就绪", GOLD),
         ("Linear1", NAVY),
         ("SwiGLU", GOLD),
         ("Linear2", NAVY),
-        ("回推归约", TEAL),
+        ("Combine", TEAL),
     ]
     text(s, 0.22, 0.96, 0.86, 0.36, "依赖", size=11, bold=True, color=NAVY, anchor=MSO_ANCHOR.MIDDLE)
     for x, w, (label, fill) in zip(headers_x, headers_w, headers):
         chip(s, x, 0.96, w, 0.32, label, fill, WHITE, 9)
-    text(s, 1.12, 1.30, 11.3, 0.18, "共享 L1 不依赖元数据。元数据完成后，共享 L2、拉 token、FP4 展开同时开始。Linear1 要等 token 和首个 L1B 权重都就绪。", size=10, color=MUTED)
+    text(s, 1.12, 1.30, 11.3, 0.18, "共享 L1 不依赖元数据。元数据完成后，共享 L2、Dispatch、FP4 展开同时开始。Linear1 要等 Dispatch 和首个 L1B 权重都就绪。", size=10, color=MUTED)
 
     def lane(y, name, h, end):
         text(s, 0.22, y, 0.86, h, name, size=10, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
@@ -393,31 +393,32 @@ def build():
     put(0, 1.72, "共享 L1", TEAL)
     put(1, 1.72, "等元数据", GOLD)
     put(2, 1.72, "共享 L2", TEAL)
-    put(3, 1.72, "等 token/L1B", GOLD)
+    put(3, 1.72, "等 Dispatch/L1B", GOLD)
     put(4, 1.72, "Linear1", NAVY)
     put(6, 1.72, "Linear2", NAVY)
-    put(0, 2.02, "元数据", RED, w=headers_w[0] + 0.06 + headers_w[1])
+    put(0, 2.02, "Dispatch 元数据", RED, w=headers_w[0] + 0.06 + headers_w[1])
     chip(s, headers_x[2], 2.02, headers_x[6] + headers_w[6] - headers_x[2], 0.22, "FP4 展开到 L1B，直到路由 GEMM 结束", GOLD, WHITE, 9)
-    put(7, 2.02, "尾归约", TEAL)
+    put(7, 2.02, "Combine 归约", TEAL)
     put(0, 2.32, "共享 SwiGLU", GOLD)
     put(1, 2.32, "等元数据", "8A93A0")
-    put(2, 2.32, "拉 token", RED, w=headers_w[2] + 0.06 + headers_w[3])
+    put(2, 2.32, "Dispatch", RED, w=headers_w[2] + 0.06 + headers_w[3])
     put(5, 2.32, "SwiGLU", GOLD)
-    put(6, 2.54, "回推", RED)
-    put(7, 2.54, "归约", TEAL)
+    put(6, 2.54, "Combine 回推", RED)
+    put(7, 2.54, "归约+RMSNorm", TEAL)
     rect(s, as_end, 1.70, 0.03, 1.02, RED)
     text(s, 11.15, 2.74, 1.28, 0.16, "AS IS 完成", size=10, bold=True, color=RED, align=PP_ALIGN.RIGHT)
 
     text(s, 0.22, 2.92, 5.8, 0.18, "TO BE    CCU 支持 UB MEM", size=12, bold=True, color=TEAL)
     shift = 1.50
-    tb_end = 10.96
+    tb_end = 11.64
     lane(3.12, "CCU", 0.26, as_end)
     lane(3.42, "AIC", 0.26, as_end)
     lane(3.72, "AIV0", 0.26, as_end)
     lane(4.02, "AIV1", 0.26, as_end)
-    put(1, 3.14, "远端元数据", RED)
-    put(2, 3.14, "拉 token", RED)
-    chip(s, headers_x[7] - shift, 3.14, 0.70, 0.22, "回推", RED, WHITE, 9)
+    put(1, 3.14, "Dispatch 元数据", RED)
+    put(2, 3.14, "Dispatch", RED)
+    chip(s, headers_x[7] - shift, 3.14, 0.62, 0.22, "回推", RED, WHITE, 9)
+    chip(s, headers_x[7] - shift + 0.66, 3.14, 0.78, 0.22, "归约", TEAL, WHITE, 9)
     put(0, 3.44, "共享 L1", TEAL)
     put(1, 3.44, "等元数据", GOLD)
     put(2, 3.44, "共享 L2", TEAL)
@@ -425,43 +426,42 @@ def build():
     chip(s, headers_x[6] - shift, 3.44, headers_w[6], 0.22, "Linear2", NAVY, WHITE, 9)
     put(1, 3.74, "本地前缀", GOLD)
     chip(s, headers_x[2], 3.74, headers_x[6] - shift + headers_w[6] - headers_x[2], 0.22, "FP4 展开到 L1B，直到路由 GEMM 结束", GOLD, WHITE, 9)
-    chip(s, headers_x[7] - shift + 0.76, 3.74, tb_end - (headers_x[7] - shift + 0.76), 0.22, "归约", TEAL, WHITE, 9)
     put(0, 4.04, "共享 SwiGLU", GOLD)
     chip(s, headers_x[5] - shift, 4.04, headers_w[5], 0.22, "SwiGLU", GOLD, WHITE, 9)
-    chip(s, headers_x[7] - shift + 0.76, 4.04, tb_end - (headers_x[7] - shift + 0.76), 0.22, "归约", TEAL, WHITE, 9)
+    chip(s, headers_x[7] - shift + 1.48, 4.04, 0.70, 0.22, "RMSNorm", GOLD, WHITE, 9)
     rect(s, tb_end, 3.12, 0.03, 1.16, TEAL)
     rect(s, as_end, 3.12, 0.03, 1.16, RED)
     rect(s, tb_end, 4.32, as_end - tb_end, 0.22, "F8E8E8")
     text(s, tb_end, 4.32, as_end - tb_end, 0.22, "端到端缩短", size=10, bold=True, color=RED, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
     text(s, 9.20, 4.32, 1.68, 0.22, "TO BE 完成", size=10, bold=True, color=TEAL, align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.MIDDLE)
 
-    text(s, 0.22, 4.60, 12.7, 0.34, "依赖顺序两边相同：Linear1 等拉取和 FP4 首块；SwiGLU 等 Linear1；Linear2 等 SwiGLU；回推等 Linear2；归约等回推到达。\nAS IS 在 Linear1 前多一段等待。TO BE 去掉这段等待后，后面各阶段整体前移，完成时刻提前。", size=11, color=INK)
+    text(s, 0.22, 4.58, 12.7, 0.40, "依赖顺序两边相同：Linear1 等 Dispatch 和 FP4 首块，其后依次是 SwiGLU、Linear2、Combine 回推、Combine 归约。传入 rms_weight 时，AIV 再做 RMSNorm。", size=11, color=INK)
 
     notes = [
-        ("占核", "AS IS：AIV1 在拉 token、SwiGLU、回推之间切换发射", "TO BE：AIV1 只做 SwiGLU 和归约"),
-        ("占在途", "AS IS：拉取在途停在 AIV1 的 3 级 UB", "TO BE：CCU 维持远端在途"),
-        ("访存", "AS IS：远端拷贝和本地计算共用 AIV1 管道", "TO BE：远端直达环缓，AIV0 仍展开 FP4"),
+        ("占核", "AS IS：AIV1 在 Dispatch、SwiGLU、Combine 回推之间切换发射", "TO BE：AIV1 做 SwiGLU；打开 RMSNorm 时再做 RMSNorm"),
+        ("占在途", "AS IS：Dispatch 在途停在 AIV1 的 3 级 UB", "TO BE：CCU 维持 Dispatch 和 Combine 的远端在途"),
+        ("访存", "AS IS：远端拷贝和本地计算共用 AIV1 管道", "TO BE：CCU 做 Dispatch、Combine 回推和归约，AIV0 仍展开 FP4"),
     ]
     for i, (title, before, after) in enumerate(notes):
         x = 0.22 + i * 4.34
-        rrect(s, x, 5.36, 4.20, 1.00, WHITE, LINE)
-        text(s, x + 0.10, 5.40, 4.00, 0.20, title, size=12, bold=True, color=NAVY)
-        text(s, x + 0.10, 5.62, 4.00, 0.32, before, size=10, color=INK)
-        text(s, x + 0.10, 5.94, 4.00, 0.32, after, size=10, color=TEAL)
-    text(s, 0.22, 6.44, 12.7, 0.58, "两边都保留 AIV0 的路由 FP4 展开。完成时刻前移，来自拉取等待和回推归约等待缩短。\nFP4 展开、GEMM、SwiGLU 的计算列宽度两边相同。多块时，后一块的拉取可以和前一块的计算重叠。", size=12, color=INK)
+        rrect(s, x, 5.06, 4.20, 1.22, WHITE, LINE)
+        text(s, x + 0.10, 5.12, 4.00, 0.22, title, size=12, bold=True, color=NAVY)
+        text(s, x + 0.10, 5.36, 4.00, 0.40, before, size=10, color=INK)
+        text(s, x + 0.10, 5.78, 4.00, 0.40, after, size=10, color=TEAL)
+    text(s, 0.22, 6.38, 12.7, 0.64, "两边都保留 AIV0 的路由 FP4 展开。FP4 读本地权重，Dispatch 读远端 token，元数据完成后可以并行。\nTO BE 由 CCU 做 Combine 归约。RMSNorm 仅在传入 rms_weight 时由 AIV 执行。完成时刻前移，来自 Dispatch 和 Combine 等待缩短。", size=12, color=INK)
 
     # 10 why
     s = prs.slides.add_slide(blank)
     rect(s, 0, 0, SLIDE_W, SLIDE_H, WHITE)
-    chrome(s, 10, total, "哪一段时间能减少，原因是什么", "远端读写可以交给 CCU。AIV0 的路由 FP4 展开、AIC 的 GEMM、AIV1 的 SwiGLU 都还在")
+    chrome(s, 10, total, "哪一段时间能减少，原因是什么", "CCU 接手 Dispatch、Combine 回推和 Combine 归约。AIV0 仍做 FP4 展开，AIV 在打开时做 RMSNorm")
     headers = ["时间段", "当前实现", "CCU 接手后", "能否缩短", "原因"]
     rows = [
-        ("元数据", "AIV0 本地计数，并写对端、轮询", "AIV0 只做本地计数前缀，CCU 做远端写和等待", "能", "AIV0 更早进入 FP4 展开，路由 GEMM 少等 AIV"),
-        ("Dispatch 拉取", "AIV1 与 epilogue 交错，经 UB 读对端", "CCU 读对端写入环缓", "等待可缩短", "拉取不再和 SwiGLU 共用 AIV1 的 MTE 与 UB"),
-        ("Combine 回推", "AIV1 与 epilogue 交错，经 UB 写回源卡", "CCU 写回源卡", "等待可缩短", "回推不再和 epilogue、归约共用 AIV1 管道"),
-        ("尾归约", "大批量：AIV0 在 FP4 的 K 循环里归约；AIV1 在拉取完成后归约", "更多归约可提前完成", "尾段可变短", "AIV0 的 FP4 展开和提前归约保持不变"),
-        ("AIC 空等", "路由 GEMM 等 AIV1 拉取，也等 AIV0 交出 FP8 权重", "仍等 token 和 L1B 权重就绪", "等待可缩短", "拉取离开 AIV1 后，输入侧等待可以缩短；权重仍由 AIV0 展开"),
-        ("FP4 展开 / GEMM / SwiGLU", "AIV0 展开路由 FP4；AIC 做 GEMM；AIV1 做 SwiGLU", "这三项仍由原来的核完成", "计算量不变", "CCU 只接远端读写，路由 GEMM 仍等 AIV0 交出 L1B"),
+        ("Dispatch 元数据", "AIV0 本地计数，并写对端、轮询", "AIV0 做本地前缀，CCU 做远端写和等待", "能", "AIV0 更早进入 FP4 展开，路由 GEMM 少等 AIV"),
+        ("Dispatch", "AIV1 与 SwiGLU 交错，经 UB 读对端 token", "CCU 读对端写入环缓", "等待可缩短", "Dispatch 与 FP4 展开分属 AIV1 和 AIV0，二者可并行"),
+        ("Combine 回推", "AIV1 与 SwiGLU 交错，经 UB 写回源卡", "CCU 写回源卡", "等待可缩短", "回推离开 AIV1 后，不再和 SwiGLU 共用管道"),
+        ("Combine 归约", "AIV 等各路到达后，按固定路由顺序求和", "CCU 在各路到达后做求和", "尾段可变短", "归约离开 AIV；仍要等各路结果到达"),
+        ("RMSNorm", "传入 rms_weight 时，AIV 在归约后执行", "仍由 AIV 执行", "计算量不变", "RMSNorm 是向量归一化，接在 Combine 归约之后"),
+        ("FP4 / GEMM / SwiGLU", "AIV0 展开路由 FP4；AIC 做 GEMM；AIV1 做 SwiGLU", "这三项仍由原来的核完成", "计算量不变", "路由 GEMM 仍等 AIV0 交出 L1B"),
         ("链路传输", "UBMEM 读写对端内存", "仍是 UBMEM 读写", "按原量级保留", "物理搬运仍在；仓内无 CCU 实测"),
     ]
     col_w = [1.7, 2.7, 2.55, 1.7, 3.75]
@@ -478,7 +478,7 @@ def build():
         for c, (w, val) in enumerate(zip(col_w, row)):
             text(s, xx + 0.06, y, w - 0.1, rh, val, size=10, bold=(c == 0 or c == 3), color=INK, anchor=MSO_ANCHOR.MIDDLE)
             xx += w
-    text(s, 0.38, 6.62, 12.5, 0.42, "源码依据：AIV0 跳过共享专家任务，只把路由 FP4 权重展开成 FP8 写入 L1B。AIV1 每轮交错推进 epilogue、拉取和回推。大批量时 AIV0 在每个 K 块后做提前归约。", size=12, color=MUTED)
+    text(s, 0.38, 6.62, 12.5, 0.42, "源码依据：AIV0 只展开路由 FP4 并写入 L1B。Combine 归约按固定路由顺序求和。传入 rms_weight 时，AIV 在归约后做 RMSNorm。", size=12, color=MUTED)
 
     prs.save(OUT)
     print(OUT)

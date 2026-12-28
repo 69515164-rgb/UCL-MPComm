@@ -360,9 +360,9 @@ def build():
     # 9 timing compare
     s = prs.slides.add_slide(blank)
     rect(s, 0, 0, SLIDE_W, SLIDE_H, WHITE)
-    chrome(s, 9, total, "依赖链与收益：当前 AIV 对比假设 CCU", "后一步等前一步的结果。色块按同一时间轴对齐。结构示意，按源码依赖排列")
+    chrome(s, 9, total, "端到端完成时刻前移：当前 AIV 对比假设 CCU", "同一时间轴。后一步等前一步。比例按源码依赖排列，用来标出完成时刻")
 
-    text(s, 0.38, 0.98, 2.2, 0.24, "必须等待的依赖", size=12, bold=True, color=NAVY, anchor=MSO_ANCHOR.MIDDLE)
+    text(s, 0.38, 0.96, 2.4, 0.22, "必须等待的依赖", size=12, bold=True, color=NAVY, anchor=MSO_ANCHOR.MIDDLE)
     deps = [
         (0.38, "1 元数据", RED),
         (2.22, "2 拉取 token", RED),
@@ -373,65 +373,94 @@ def build():
         (11.42, "7 归约", TEAL),
     ]
     for i, (x, label, fill) in enumerate(deps):
-        chip(s, x, 1.24, 1.62, 0.32, label, fill, WHITE, 11)
+        chip(s, x, 1.20, 1.62, 0.30, label, fill, WHITE, 11)
         if i < len(deps) - 1:
-            arrow_right(s, x + 1.64, 1.33, 0.16, 0.14, "8A93A0")
-    text(s, 0.38, 1.58, 12.5, 0.22, "共享 GEMM 不依赖路由，可与元数据并行。路由 Linear1 要等元数据和首波拉取；SwiGLU 要等 Linear1；回推要等 Linear2；归约要等对端回推到达。", size=11, color=MUTED)
+            arrow_right(s, x + 1.64, 1.28, 0.16, 0.14, "8A93A0")
 
-    def lane(slide, y, name):
-        text(slide, 0.38, y, 0.72, 0.30, name, size=11, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
-        rect(slide, 1.12, y, 11.80, 0.32, GRAY_BG)
+    # Shared axis: both bars end exactly on their finish lines.
+    axis_x, now_end, ccu_end = 1.28, 12.70, 10.00
+    text(s, 0.38, 1.56, 9.2, 0.22, "端到端关键路径：暴露的通信加在计算后面，完成时刻被推后", size=12, bold=True, color=INK)
 
-    text(s, 0.38, 1.84, 8.4, 0.24, "当前：拉取、SwiGLU、回推、归约排在同一路 AIV1 上", size=12, bold=True, color=RED)
-    for name, y in (("CCU", 2.10), ("AIC", 2.44), ("AIV0", 2.78), ("AIV1", 3.12)):
-        lane(s, y, name)
-    chip(s, 1.20, 2.12, 1.70, 0.28, "未参与", "8A93A0", WHITE, 10)
-    chip(s, 1.20, 2.46, 1.70, 0.28, "共享 GEMM", TEAL, WHITE, 10)
-    chip(s, 3.00, 2.46, 1.55, 0.28, "等拉取", GOLD, WHITE, 10)
-    chip(s, 4.65, 2.46, 5.55, 0.28, "路由 Linear1 / Linear2", NAVY, WHITE, 10)
-    chip(s, 10.30, 2.46, 2.50, 0.28, "收尾 GEMM", NAVY, WHITE, 10)
-    chip(s, 1.20, 2.80, 1.70, 0.28, "元数据", RED, WHITE, 10)
-    chip(s, 3.00, 2.80, 7.20, 0.28, "FP4 展开，间隙提前归约", GOLD, WHITE, 10)
-    chip(s, 10.30, 2.80, 2.50, 0.28, "尾归约", TEAL, WHITE, 10)
-    chip(s, 1.20, 3.14, 1.70, 0.28, "等元数据", "8A93A0", WHITE, 10)
-    chip(s, 3.00, 3.14, 1.55, 0.28, "拉取", RED, WHITE, 10)
-    chip(s, 4.65, 3.14, 2.15, 0.28, "SwiGLU", GOLD, WHITE, 10)
-    chip(s, 6.90, 3.14, 1.55, 0.28, "回推", RED, WHITE, 10)
-    chip(s, 8.55, 3.14, 4.25, 0.28, "归约排在回推之后", TEAL, WHITE, 10)
-    text(s, 1.12, 3.46, 11.7, 0.22, "竖向对齐：AIC 的“等拉取”对着 AIV1 的拉取。AIV1 做拉取时 SwiGLU 停住，做回推时归约往后排。块与块之间仍按环缓交错。", size=11, color=MUTED)
+    def path_bar(y, label, color, segments):
+        text(s, 0.38, y, 0.86, 0.34, label, size=11, bold=True, color=color, anchor=MSO_ANCHOR.MIDDLE)
+        x = axis_x
+        for w, name, fill in segments:
+            chip(s, x, y, w, 0.34, name, fill, WHITE, 10)
+            x += w + 0.04
+        return x - 0.04
 
-    text(s, 0.38, 3.70, 9.2, 0.24, "假设：CCU 做远端读写，AIV 连续做本地计算", size=12, bold=True, color=TEAL)
-    for name, y in (("CCU", 3.96), ("AIC", 4.30), ("AIV0", 4.64), ("AIV1", 4.98)):
-        lane(s, y, name)
-    chip(s, 1.20, 3.98, 1.70, 0.28, "远端元数据", RED, WHITE, 10)
-    chip(s, 3.00, 3.98, 3.70, 0.28, "拉取，与计算重叠", RED, WHITE, 10)
-    chip(s, 6.80, 3.98, 3.40, 0.28, "回推，与归约重叠", RED, WHITE, 10)
-    chip(s, 1.20, 4.32, 1.70, 0.28, "共享 GEMM", TEAL, WHITE, 10)
-    chip(s, 3.00, 4.32, 1.05, 0.28, "等首波", GOLD, WHITE, 10)
-    chip(s, 4.15, 4.32, 6.05, 0.28, "路由 Linear1 / Linear2", NAVY, WHITE, 10)
-    chip(s, 10.30, 4.32, 2.50, 0.28, "收尾 GEMM", NAVY, WHITE, 10)
-    chip(s, 1.20, 4.66, 1.70, 0.28, "本地前缀", GOLD, WHITE, 10)
-    chip(s, 3.00, 4.66, 7.20, 0.28, "FP4 展开，与 CCU 拉取重叠", GOLD, WHITE, 10)
-    chip(s, 10.30, 4.66, 2.50, 0.28, "归约", TEAL, WHITE, 10)
-    chip(s, 3.00, 5.00, 1.05, 0.28, "等首块", GOLD, WHITE, 10)
-    chip(s, 4.15, 5.00, 6.05, 0.28, "SwiGLU / 量化，与拉取回推重叠", GOLD, WHITE, 10)
-    chip(s, 10.30, 5.00, 2.50, 0.28, "归约", TEAL, WHITE, 10)
-    text(s, 1.12, 5.32, 11.7, 0.22, "依赖还在：对端计数和 token 到达前，路由计算仍要等。缩短的是 AIV 被远端读写占住、以及 AIC 跟着空等的那段。", size=11, color=MUTED)
+    # 7 segments + 6 gaps fill 1.28 -> 12.70; 4 segments + 3 gaps fill 1.28 -> 10.00
+    now_end_drawn = path_bar(1.82, "当前", RED, [
+        (1.50, "元数据", RED),
+        (1.40, "拉取暴露", RED),
+        (1.85, "Linear1", NAVY),
+        (1.50, "SwiGLU", GOLD),
+        (1.85, "Linear2", NAVY),
+        (1.40, "回推暴露", RED),
+        (1.68, "尾归约", TEAL),
+    ])
+    ccu_end_drawn = path_bar(2.22, "假设", TEAL, [
+        (1.30, "元数据等待", RED),
+        (1.00, "首波拉取", RED),
+        (5.05, "Linear1 + SwiGLU + Linear2", NAVY),
+        (1.25, "尾归约", TEAL),
+    ])
+    rect(s, now_end_drawn, 1.78, 0.035, 0.84, RED)
+    rect(s, ccu_end_drawn, 1.78, 0.035, 0.84, TEAL)
+    text(s, 0.38, 2.62, 8.8, 0.40, "当前完成 = 元数据 + 拉取暴露 + 计算 + 回推暴露 + 尾归约\n假设完成 = 元数据等待 + 首波拉取 + 计算 + 缩短后的尾归约", size=11, color=INK)
+    rect(s, ccu_end_drawn, 2.64, now_end_drawn - ccu_end_drawn, 0.32, "F8E8E8")
+    text(s, ccu_end_drawn, 2.64, now_end_drawn - ccu_end_drawn, 0.32, "端到端缩短", size=12, bold=True, color=RED, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+    text(s, ccu_end_drawn - 0.95, 2.98, 1.05, 0.18, "假设完成", size=10, bold=True, color=TEAL, align=PP_ALIGN.RIGHT)
+    text(s, now_end_drawn - 0.95, 2.98, 1.05, 0.18, "当前完成", size=10, bold=True, color=RED, align=PP_ALIGN.RIGHT)
 
-    benefits = [
-        ("元数据起步", "AIV0 做完远端轮询才展开权重", "CCU 做远端写和等待", "AIV0 更早进入 FP4 展开"),
-        ("拉取与 AIC 等待", "拉取和 SwiGLU 轮流占 AIV1", "CCU 拉取，AIV1 做 SwiGLU", "拉取暴露和 AIC 空等都缩短"),
-        ("回推与尾归约", "回推占住 AIV1，归约往后排", "CCU 回推，AIV 提前归约", "回推暴露和尾归约缩短"),
-        ("保持原量级", "GEMM、SwiGLU、FP4、归约", "计算仍由 AIC 和 AIV 完成", "链路仍走同一条 UBMEM"),
+    text(s, 0.38, 3.22, 10.8, 0.20, "通信还在发生，但改到计算旁边，完成时刻跟着关键路径一起前移", size=12, bold=True, color=NAVY)
+
+    def lane(y, name, end):
+        text(s, 0.38, y, 0.72, 0.28, name, size=11, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
+        rect(s, axis_x, y, end - axis_x, 0.28, GRAY_BG)
+
+    text(s, 0.38, 3.44, 6.5, 0.18, "当前占用，做到当前完成", size=11, bold=True, color=RED)
+    for name, y in (("通信", 3.64), ("AIC", 3.96), ("AIV", 4.28)):
+        lane(y, name, now_end_drawn)
+    chip(s, 1.28, 3.66, 1.50, 0.24, "元数据", RED, WHITE, 10)
+    chip(s, 2.82, 3.66, 1.40, 0.24, "拉取", RED, WHITE, 10)
+    chip(s, 7.55, 3.66, 1.40, 0.24, "回推", RED, WHITE, 10)
+    chip(s, 1.28, 3.98, 1.50, 0.24, "共享 GEMM", TEAL, WHITE, 10)
+    chip(s, 2.82, 3.98, 1.40, 0.24, "等拉取", GOLD, WHITE, 10)
+    chip(s, 4.26, 3.98, 4.70, 0.24, "Linear1 / Linear2", NAVY, WHITE, 10)
+    chip(s, 9.00, 3.98, 1.50, 0.24, "收尾", NAVY, WHITE, 10)
+    chip(s, 1.28, 4.30, 1.50, 0.24, "等元数据", "8A93A0", WHITE, 10)
+    chip(s, 2.82, 4.30, 4.70, 0.24, "FP4 / SwiGLU 被通信打断", GOLD, WHITE, 10)
+    chip(s, 7.56, 4.30, 5.10, 0.24, "尾归约排在回推之后", TEAL, WHITE, 10)
+
+    text(s, 0.38, 4.64, 6.5, 0.18, "假设占用，做到假设完成", size=11, bold=True, color=TEAL)
+    for name, y in (("CCU", 4.84), ("AIC", 5.16), ("AIV", 5.48)):
+        lane(y, name, ccu_end_drawn)
+    chip(s, 1.28, 4.86, 1.30, 0.24, "元数据", RED, WHITE, 10)
+    chip(s, 2.62, 4.86, 3.55, 0.24, "拉取，与计算重叠", RED, WHITE, 10)
+    chip(s, 6.21, 4.86, 3.75, 0.24, "回推，与归约重叠", RED, WHITE, 10)
+    chip(s, 1.28, 5.18, 1.30, 0.24, "共享 GEMM", TEAL, WHITE, 10)
+    chip(s, 2.62, 5.18, 1.00, 0.24, "等首波", GOLD, WHITE, 10)
+    chip(s, 3.66, 5.18, 5.05, 0.24, "Linear1 / Linear2 连续", NAVY, WHITE, 10)
+    chip(s, 1.28, 5.50, 1.30, 0.24, "本地前缀", GOLD, WHITE, 10)
+    chip(s, 2.62, 5.50, 5.05, 0.24, "FP4 / SwiGLU 连续", GOLD, WHITE, 10)
+    chip(s, 7.71, 5.50, 2.25, 0.24, "归约提前收尾", TEAL, WHITE, 10)
+    rect(s, ccu_end_drawn, 4.84, now_end_drawn - ccu_end_drawn, 0.92, "F4F6F8")
+    text(s, ccu_end_drawn + 0.06, 5.02, now_end_drawn - ccu_end_drawn - 0.12, 0.56, "假设方案\n已经结束", size=12, bold=True, color=TEAL, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+    rect(s, now_end_drawn, 3.64, 0.035, 0.92, RED)
+    rect(s, ccu_end_drawn, 4.84, 0.035, 0.92, TEAL)
+
+    gains = [
+        ("拉取暴露离开关键路径", "下一块拉取与当前 SwiGLU 并行"),
+        ("回推暴露离开关键路径", "回推与归约并行，尾归约提前"),
+        ("计算量保持原样", "GEMM、SwiGLU、FP4、归约仍由原单元完成"),
     ]
-    for i, (title, before, after, gain) in enumerate(benefits):
-        x = 0.38 + i * 3.22
-        rrect(s, x, 5.58, 3.10, 1.42, WHITE, LINE)
-        rect(s, x, 5.58, 0.08, 1.42, RED if i < 3 else NAVY)
-        text(s, x + 0.18, 5.62, 2.82, 0.24, title, size=12, bold=True, color=INK)
-        text(s, x + 0.18, 5.88, 2.82, 0.30, "当前  " + before, size=10, color=MUTED)
-        text(s, x + 0.18, 6.18, 2.82, 0.30, "之后  " + after, size=10, color=INK)
-        text(s, x + 0.18, 6.50, 2.82, 0.40, gain, size=11, bold=True, color=TEAL if i < 3 else NAVY)
+    for i, (title, body) in enumerate(gains):
+        x = 0.38 + i * 4.28
+        rrect(s, x, 6.08, 4.14, 0.98, WHITE, LINE)
+        rect(s, x, 6.08, 0.08, 0.98, TEAL if i < 2 else NAVY)
+        text(s, x + 0.18, 6.16, 3.84, 0.28, title, size=13, bold=True, color=INK)
+        text(s, x + 0.18, 6.48, 3.84, 0.46, body, size=12, color=MUTED)
 
     # 10 why
     s = prs.slides.add_slide(blank)

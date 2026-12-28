@@ -107,7 +107,7 @@ def build():
     prs.slide_width = Inches(SLIDE_W)
     prs.slide_height = Inches(SLIDE_H)
     blank = prs.slide_layouts[6]
-    total = 8
+    total = 10
 
     # 1 cover
     s = prs.slides.add_slide(blank)
@@ -348,6 +348,79 @@ def build():
         text(s, x + 0.14, y + 0.1, 0.6, 0.32, num, size=14, bold=True, color=RED)
         text(s, x + 0.78, y + 0.1, 5.3, 0.32, title, size=14, bold=True, color=INK)
         text(s, x + 0.16, y + 0.5, 5.96, 0.76, body, size=12, color=INK)
+
+    # 9 timing compare
+    s = prs.slides.add_slide(blank)
+    rect(s, 0, 0, SLIDE_W, SLIDE_H, WHITE)
+    chrome(s, 9, total, "时序对比：AIV 内存语义 vs 假设 CCU 内存语义", "结构示意，不是实测微秒。Mega Gate 无跨卡通信，对比只针对 MegaMoE")
+
+    def lane(slide, y, name):
+        text(slide, 0.38, y, 0.78, 0.36, name, size=11, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
+        rect(slide, 1.2, y, 11.7, 0.4, GRAY_BG)
+
+    text(s, 0.38, 1.02, 6.5, 0.28, "当前：通信和向量计算轮流占用同一组 AIV", size=13, bold=True, color=RED)
+    for name, y in (("CCU", 1.38), ("AIC", 1.84), ("AIV0", 2.30), ("AIV1", 2.76)):
+        lane(s, y, name)
+    chip(s, 1.28, 1.40, 1.5, 0.34, "未参与", "8A93A0", WHITE, 10)
+    chip(s, 1.28, 1.86, 2.3, 0.34, "共享 GEMM", TEAL, WHITE, 10)
+    chip(s, 3.7, 1.86, 1.3, 0.34, "等输入", GOLD, WHITE, 10)
+    chip(s, 5.12, 1.86, 4.3, 0.34, "路由 Linear1 / Linear2", NAVY, WHITE, 10)
+    chip(s, 9.55, 1.86, 1.5, 0.34, "收尾", NAVY, WHITE, 10)
+    chip(s, 1.28, 2.32, 2.15, 0.34, "本地计数 + 远端写轮询", RED, WHITE, 10)
+    chip(s, 3.55, 2.32, 5.3, 0.34, "FP4 展开，间隙里提前归约", GOLD, WHITE, 10)
+    chip(s, 8.98, 2.32, 2.0, 0.34, "尾归约", TEAL, WHITE, 10)
+    chip(s, 1.28, 2.78, 1.7, 0.34, "等元数据", "8A93A0", WHITE, 10)
+    chip(s, 3.1, 2.78, 5.6, 0.34, "拉取、SwiGLU、回推、归约轮转", RED, WHITE, 10)
+    chip(s, 8.82, 2.78, 2.15, 0.34, "尾归约", TEAL, WHITE, 10)
+    text(s, 1.2, 3.22, 11.6, 0.28, "AIV1 在同一轮询环里依次推进 epilogue、拉取、回推和归约。这一拍在做远端读写时，SwiGLU 和后续 AIC 取数都要等。", size=12, color=MUTED)
+
+    text(s, 0.38, 3.62, 8.5, 0.28, "假设：CCU 承接远端读写，AIV 只做本地向量计算", size=13, bold=True, color=TEAL)
+    for name, y in (("CCU", 3.98), ("AIC", 4.44), ("AIV0", 4.90), ("AIV1", 5.36)):
+        lane(s, y, name)
+    chip(s, 1.28, 4.00, 2.15, 0.34, "远端计数与记录", RED, WHITE, 10)
+    chip(s, 3.55, 4.00, 3.3, 0.34, "拉取 FP8 token", RED, WHITE, 10)
+    chip(s, 7.0, 4.00, 3.5, 0.34, "回推 BF16 结果", RED, WHITE, 10)
+    chip(s, 1.28, 4.46, 2.3, 0.34, "共享 GEMM", TEAL, WHITE, 10)
+    chip(s, 3.7, 4.46, 0.85, 0.34, "等首波", GOLD, WHITE, 10)
+    chip(s, 4.67, 4.46, 4.5, 0.34, "路由 Linear1 / Linear2", NAVY, WHITE, 10)
+    chip(s, 9.29, 4.46, 1.4, 0.34, "收尾", NAVY, WHITE, 10)
+    chip(s, 1.28, 4.92, 1.7, 0.34, "本地计数前缀", GOLD, WHITE, 10)
+    chip(s, 3.1, 4.92, 4.55, 0.34, "FP4 展开，与 CCU 拉取重叠", GOLD, WHITE, 10)
+    chip(s, 7.78, 4.92, 2.4, 0.34, "归约", TEAL, WHITE, 10)
+    chip(s, 2.3, 5.38, 5.3, 0.34, "SwiGLU / 量化，与 CCU 拉取回推重叠", GOLD, WHITE, 10)
+    chip(s, 7.74, 5.38, 2.5, 0.34, "归约", TEAL, WHITE, 10)
+    text(s, 1.2, 5.86, 11.6, 0.55, "对端计数和 token 到达前，路由计算仍要等。缩短的是 AIV 被远端读写占用、以及 AIC 因此空等的那段时间。\n链路搬运仍走同一条 UBMEM 路径，这段时间按原量级保留。仓内没有 CCU 内存语义的实测时延。", size=12, color=INK)
+    text(s, 0.38, 6.55, 12.4, 0.48, "能缩短的窗口：元数据起步、拉取暴露、回推暴露、AIC 等输入、尾归约。计算量保持不变的：GEMM、SwiGLU、FP4 展开、归约。", size=13, bold=True, color=NAVY)
+
+    # 10 why
+    s = prs.slides.add_slide(blank)
+    rect(s, 0, 0, SLIDE_W, SLIDE_H, WHITE)
+    chrome(s, 10, total, "哪一段时间能减少，原因是什么", "收益来自把远端读写从 AIV 挪到 CCU，GEMM 与 SwiGLU 的计算量保持不变")
+    headers = ["时间段", "当前实现", "CCU 接手后", "能否缩短", "原因"]
+    rows = [
+        ("元数据", "AIV0 本地计数，并写对端、轮询", "AIV0 只做本地计数前缀，CCU 做远端写和等待", "能", "AIV0 更早进入 FP4 展开，路由 GEMM 少等 AIV"),
+        ("Dispatch 拉取", "AIV1 经 UB 从对端读 FP8", "CCU 读对端写入环缓", "能", "拉取与 SwiGLU 并行，AIC 等输入的气泡变短"),
+        ("Combine 回推", "AIV1 经 UB 把 BF16 写回源卡", "CCU 写回源卡", "能", "回推与 epilogue、归约分到不同执行单元"),
+        ("尾归约", "拉取回推排空后集中做", "更多归约提前完成", "尾段可变短", "归约间隙里不再插入远端读写"),
+        ("AIC 空等", "等 AIV0 展开或 AIV1 拉取", "只等数据和权重就绪", "能", "生产者与远端读写分开推进"),
+        ("GEMM / SwiGLU", "AIC 与 AIV 计算", "仍由 AIC 与 AIV 计算", "计算量不变", "CCU 只承担内存语义"),
+        ("链路传输", "UBMEM 读写对端内存", "仍是 UBMEM 读写", "按原量级保留", "物理搬运仍在；仓内无 CCU 实测"),
+    ]
+    col_w = [1.7, 2.7, 2.55, 1.7, 3.75]
+    x0, y0, rh = 0.38, 1.12, 0.72
+    rect(s, x0, y0, sum(col_w), 0.4, NAVY)
+    xx = x0
+    for w, htxt in zip(col_w, headers):
+        text(s, xx + 0.06, y0, w - 0.1, 0.4, htxt, size=11, bold=True, color=WHITE, anchor=MSO_ANCHOR.MIDDLE)
+        xx += w
+    for r, row in enumerate(rows):
+        y = y0 + 0.4 + r * rh
+        rect(s, x0, y, sum(col_w), rh, WHITE if r % 2 == 0 else GRAY_BG, LINE, 0.5)
+        xx = x0
+        for c, (w, val) in enumerate(zip(col_w, row)):
+            text(s, xx + 0.06, y, w - 0.1, rh, val, size=10, bold=(c == 0 or c == 3), color=INK, anchor=MSO_ANCHOR.MIDDLE)
+            xx += w
+    text(s, 0.38, 6.62, 12.5, 0.42, "源码依据：AIV1 主循环依次调用 epilogue、dispatch pull、combine push 和 reduce；AIV0 先做元数据，再在权重展开的 K 循环里做提前归约。", size=12, color=MUTED)
 
     prs.save(OUT)
     print(OUT)

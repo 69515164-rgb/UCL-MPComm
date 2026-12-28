@@ -359,56 +359,83 @@ def build():
     # 9 timing compare
     s = prs.slides.add_slide(blank)
     rect(s, 0, 0, SLIDE_W, SLIDE_H, WHITE)
-    chrome(s, 9, total, "真实实现已有通算重叠，CCU 减少的是 AIV1 上的共享", "源码按 mix(1,2) 分工。AIV1 在同一循环里交错推进 epilogue、拉取和回推")
+    chrome(s, 9, total, "AS IS 与 TO BE 时序：依赖关系和端到端完成时刻", "同一时间轴。色块按源码依赖对齐。比例用来标出完成时刻")
 
-    text(s, 0.38, 0.96, 12.5, 0.24, "当前实现已经让 AIC 计算和 AIV 通信重叠。AIV0 与 AIV1 按职责分工，通信和计算都在这 64 个 AIV 里完成。", size=13, bold=True, color=NAVY)
-
-    def lane(y, name):
-        text(s, 0.38, y, 0.72, 0.30, name, size=11, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
-        rect(s, 1.14, y, 11.76, 0.30, GRAY_BG)
-
-    text(s, 0.38, 1.26, 6.5, 0.22, "当前 MegaMoE 的真实重叠", size=12, bold=True, color=INK)
-    for name, y in (("AIC", 1.52), ("AIV0", 1.86), ("AIV1", 2.20)):
-        lane(y, name)
-    chip(s, 1.22, 1.54, 2.20, 0.26, "共享 GEMM", TEAL, WHITE, 10)
-    chip(s, 3.50, 1.54, 6.40, 0.26, "路由 Linear1 / Linear2，等块就绪", NAVY, WHITE, 10)
-    chip(s, 10.00, 1.54, 2.80, 0.26, "收尾 GEMM", NAVY, WHITE, 10)
-    chip(s, 1.22, 1.88, 2.20, 0.26, "元数据", RED, WHITE, 10)
-    chip(s, 3.50, 1.88, 6.40, 0.26, "路由 FP4 展开到 L1B，供 AIC 做路由 GEMM", GOLD, WHITE, 10)
-    chip(s, 10.00, 1.88, 2.80, 0.26, "尾归约", TEAL, WHITE, 10)
-    chip(s, 1.22, 2.22, 2.20, 0.26, "等元数据", "8A93A0", WHITE, 10)
-    chip(s, 3.50, 2.22, 6.40, 0.26, "同一循环交错：拉取、SwiGLU、回推", GOLD, WHITE, 10)
-    chip(s, 10.00, 2.22, 2.80, 0.26, "尾归约", TEAL, WHITE, 10)
-    text(s, 1.14, 2.54, 11.7, 0.22, "AIV0 在元数据完成后持续做路由 FP4 展开。大批量时，展开的每个 K 块之后插入一次提前归约。AIV1 每轮交错推进 epilogue、拉取和回推。", size=11, color=MUTED)
-
-    benefits = [
-        ("1  占核", "32 个 AIV1 同时承担 SwiGLU 和远端读写。通信和计算共用这些核。", "CCU 接走远端读写后，AIV1 的发射时间留给 epilogue 和归约。"),
-        ("2  占在途", "当前拉取用 3 级 UB 流水。大批量回推在提前归约时也是 3 级。", "在途深度受 AIV1 的 UB 和同一核的发射节奏限制。CCU 的在途不再占这几级缓冲。"),
-        ("3  访存冲突", "远端拉取、回推和本地 SwiGLU、归约共用 AIV1 的 UB、MTE2、MTE3。", "交错推进时这些管道仍是同一套。CCU 直达环缓后，AIV1 的 UB 和 MTE 留给本地计算。"),
+    deps = [
+        (0.38, "1 元数据", RED),
+        (2.18, "2 拉 token", RED),
+        (3.98, "3 FP4 到 L1B", GOLD),
+        (5.78, "4 Linear1", NAVY),
+        (7.58, "5 SwiGLU", GOLD),
+        (9.38, "6 Linear2", NAVY),
+        (11.18, "7 回推归约", TEAL),
     ]
-    for i, (title, now, after) in enumerate(benefits):
-        x = 0.38 + i * 4.28
-        rrect(s, x, 2.88, 4.14, 2.28, WHITE, LINE)
-        rect(s, x, 2.88, 4.14, 0.36, NAVY)
-        text(s, x + 0.12, 2.88, 3.90, 0.36, title, size=13, bold=True, color=WHITE, anchor=MSO_ANCHOR.MIDDLE)
-        text(s, x + 0.12, 3.32, 3.90, 0.22, "当前", size=11, bold=True, color=RED)
-        text(s, x + 0.12, 3.54, 3.90, 0.70, now, size=11, color=INK)
-        text(s, x + 0.12, 4.26, 3.90, 0.22, "CCU 接上以后", size=11, bold=True, color=TEAL)
-        text(s, x + 0.12, 4.48, 3.90, 0.58, after, size=11, color=INK)
+    for i, (x, label, fill) in enumerate(deps):
+        chip(s, x, 0.98, 1.62, 0.28, label, fill, WHITE, 10)
+        if i < len(deps) - 1:
+            arrow_right(s, x + 1.64, 1.05, 0.14, 0.14, "8A93A0")
+    text(s, 0.38, 1.28, 12.5, 0.20, "共享 GEMM 不依赖元数据。路由 Linear1 同时等拉取到的 token 和 AIV0 写入 L1B 的 FP8 权重。SwiGLU 等 Linear1，回推等 Linear2，归约等对端结果到达。", size=11, color=MUTED)
 
-    text(s, 0.38, 5.30, 12.5, 0.22, "三条好处对应的时序变化", size=12, bold=True, color=NAVY)
-    text(s, 0.38, 5.56, 0.9, 0.28, "当前", size=11, bold=True, color=RED, anchor=MSO_ANCHOR.MIDDLE)
-    rect(s, 1.30, 5.56, 11.40, 0.30, GRAY_BG)
-    chip(s, 1.34, 5.58, 3.40, 0.26, "AIC 计算与 AIV 通信已重叠", TEAL, WHITE, 10)
-    chip(s, 4.82, 5.58, 3.70, 0.26, "AIV1 交错推进，管道共用", GOLD, WHITE, 10)
-    chip(s, 8.60, 5.58, 4.02, 0.26, "共享造成的等待仍在", RED, WHITE, 10)
-    text(s, 0.38, 5.94, 0.9, 0.28, "假设", size=11, bold=True, color=TEAL, anchor=MSO_ANCHOR.MIDDLE)
-    rect(s, 1.30, 5.94, 8.70, 0.30, GRAY_BG)
-    chip(s, 1.34, 5.96, 3.40, 0.26, "CCU 独立维持远端在途", TEAL, WHITE, 10)
-    chip(s, 4.82, 5.96, 5.10, 0.26, "AIV0 继续 FP4 展开，AIV1 做本地计算", TEAL, WHITE, 10)
-    rect(s, 10.08, 5.94, 2.62, 0.30, "F8E8E8")
-    text(s, 10.08, 5.94, 2.62, 0.30, "等待段可缩短", size=12, bold=True, color=RED, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
-    text(s, 0.38, 6.36, 12.5, 0.64, "CCU 的收益来自减少 AIV1 上的共享，当前核里已经存在的通算重叠继续保留。\n完成时刻能前移多少，取决于这段共享造成的等待。仓内没有分段实测，这里不写成微秒。", size=12, color=INK)
+    def lane(y, name, h=0.30):
+        text(s, 0.28, y, 0.78, h, name, size=11, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
+        rect(s, 1.10, y, 11.55, h, GRAY_BG)
+
+    text(s, 0.28, 1.50, 4.2, 0.20, "AS IS", size=12, bold=True, color=RED)
+    lane(1.72, "AIC")
+    lane(2.06, "AIV0")
+    text(s, 0.28, 2.40, 0.78, 0.62, "AIV1", size=11, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
+    rect(s, 1.10, 2.40, 11.55, 0.62, GRAY_BG)
+    chip(s, 1.16, 1.74, 1.85, 0.26, "共享 GEMM", TEAL, WHITE, 10)
+    chip(s, 3.07, 1.74, 1.35, 0.26, "等 token/L1B", GOLD, WHITE, 9)
+    chip(s, 4.48, 1.74, 5.55, 0.26, "路由 Linear1 / Linear2", NAVY, WHITE, 10)
+    chip(s, 10.09, 1.74, 2.46, 0.26, "收尾 GEMM", NAVY, WHITE, 10)
+    chip(s, 1.16, 2.08, 1.85, 0.26, "元数据", RED, WHITE, 10)
+    chip(s, 3.07, 2.08, 6.96, 0.26, "路由 FP4 展开到 L1B", GOLD, WHITE, 10)
+    chip(s, 10.09, 2.08, 2.46, 0.26, "尾归约", TEAL, WHITE, 10)
+    chip(s, 1.16, 2.42, 1.85, 0.18, "等元数据", "8A93A0", WHITE, 9)
+    chip(s, 3.07, 2.42, 6.96, 0.18, "拉取 token，与计算交错", RED, WHITE, 9)
+    chip(s, 4.48, 2.62, 5.55, 0.18, "SwiGLU，与拉取回推交错", GOLD, WHITE, 9)
+    chip(s, 7.40, 2.82, 2.63, 0.18, "回推", RED, WHITE, 9)
+    chip(s, 10.09, 2.82, 2.46, 0.18, "尾归约", TEAL, WHITE, 9)
+    rect(s, 12.55, 1.72, 0.035, 1.30, RED)
+    text(s, 11.35, 3.04, 1.20, 0.18, "AS IS 完成", size=10, bold=True, color=RED, align=PP_ALIGN.RIGHT)
+
+    text(s, 0.28, 3.24, 6.5, 0.20, "TO BE    CCU 支持 UB MEM", size=12, bold=True, color=TEAL)
+    lane(3.46, "CCU")
+    lane(3.80, "AIC")
+    lane(4.14, "AIV0")
+    lane(4.48, "AIV1")
+    chip(s, 1.16, 3.48, 1.55, 0.26, "远端元数据", RED, WHITE, 10)
+    chip(s, 2.77, 3.48, 4.55, 0.26, "拉取 token，与计算重叠", RED, WHITE, 10)
+    chip(s, 7.38, 3.48, 2.55, 0.26, "回推，与归约重叠", RED, WHITE, 10)
+    chip(s, 1.16, 3.82, 1.55, 0.26, "共享 GEMM", TEAL, WHITE, 10)
+    chip(s, 2.77, 3.82, 0.95, 0.26, "等首波", GOLD, WHITE, 9)
+    chip(s, 3.78, 3.82, 4.70, 0.26, "路由 Linear1 / Linear2", NAVY, WHITE, 10)
+    chip(s, 8.54, 3.82, 1.39, 0.26, "收尾", NAVY, WHITE, 10)
+    chip(s, 1.16, 4.16, 1.55, 0.26, "本地前缀", GOLD, WHITE, 10)
+    chip(s, 2.77, 4.16, 5.71, 0.26, "路由 FP4 展开到 L1B", GOLD, WHITE, 10)
+    chip(s, 8.54, 4.16, 1.39, 0.26, "归约", TEAL, WHITE, 10)
+    chip(s, 2.77, 4.50, 0.95, 0.26, "等首块", GOLD, WHITE, 9)
+    chip(s, 3.78, 4.50, 4.70, 0.26, "SwiGLU / 量化", GOLD, WHITE, 10)
+    chip(s, 8.54, 4.50, 1.39, 0.26, "归约", TEAL, WHITE, 10)
+    rect(s, 9.93, 3.46, 0.035, 1.32, TEAL)
+    rect(s, 12.55, 3.46, 0.035, 1.32, RED)
+    rect(s, 9.93, 4.82, 2.62, 0.26, "F8E8E8")
+    text(s, 9.93, 4.82, 2.62, 0.26, "端到端缩短", size=11, bold=True, color=RED, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+    text(s, 8.55, 4.82, 1.30, 0.26, "TO BE 完成", size=10, bold=True, color=TEAL, align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.MIDDLE)
+
+    notes = [
+        ("占核", "AS IS 的 AIV1 同时发射拉取、SwiGLU 和回推", "TO BE 的 AIV1 只发射 SwiGLU 和归约"),
+        ("占在途", "AS IS 拉取在途停在 AIV1 的 3 级 UB", "TO BE 由 CCU 维持远端在途"),
+        ("访存冲突", "AS IS 远端拷贝和本地计算共用 AIV1 管道", "TO BE 远端直达环缓，AIV0 仍做 FP4 展开"),
+    ]
+    for i, (title, before, after) in enumerate(notes):
+        x = 0.28 + i * 4.32
+        rrect(s, x, 5.18, 4.18, 1.18, WHITE, LINE)
+        text(s, x + 0.12, 5.24, 3.94, 0.24, title, size=12, bold=True, color=NAVY)
+        text(s, x + 0.12, 5.50, 3.94, 0.36, before, size=11, color=INK)
+        text(s, x + 0.12, 5.88, 3.94, 0.38, after, size=11, color=TEAL)
+    text(s, 0.28, 6.44, 12.6, 0.58, "两边都保留 AIV0 的路由 FP4 展开，AIC 做路由 GEMM 前仍要等 L1B。大批量时，AIV0 在每个 K 块展开后做提前归约。\n完成时刻前移，来自拉取、回推和归约等待缩短。FP4 展开、GEMM、SwiGLU 的计算量保持不变。", size=12, color=INK)
 
     # 10 why
     s = prs.slides.add_slide(blank)

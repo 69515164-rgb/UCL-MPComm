@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-slide compare: AS IS AIV UB MEM vs TO BE CCU UB MEM."""
+"""One-slide compare: MegaMoE AS IS AIV UB MEM vs TO BE CCU UB MEM."""
 
 from pathlib import Path
 
@@ -18,8 +18,7 @@ FONT = "Noto Sans CJK SC"
 INK, RED, NAVY = "181C23", "C7000B", "1F4E79"
 WHITE, MUTED, LINE = "FFFFFF", "5C6570", "D9DDE3"
 TEAL, GOLD = "0E7A76", "8A5A12"
-TEAL_BG, RED_BG, BLUE_BG = "E7F4F3", "FDECEC", "E8EEF5"
-CORE_OFF = "E6E8EC"
+TEAL_BG, RED_BG = "E7F4F3", "FDECEC"
 
 
 def rgb(value):
@@ -77,19 +76,11 @@ def rrect(slide, x, y, w, h, fill, line=NAVY, lw=1.15):
     shape.fill.fore_color.rgb = rgb(fill)
     shape.line.color.rgb = rgb(line)
     shape.line.width = Pt(lw)
-    # tighten corner
     try:
         shape.adjustments[0] = 0.08
     except Exception:
         pass
     return shape
-
-
-def cores(slide, x, y, taken, taken_fill, free_fill, cols=12, size=0.105, gap=0.028):
-    for i in range(72):
-        cx = x + (i % cols) * (size + gap)
-        cy = y + (i // cols) * (size + gap)
-        rect(slide, cx, cy, size, size, taken_fill if i < taken else free_fill)
 
 
 def build():
@@ -99,90 +90,69 @@ def build():
     s = prs.slides.add_slide(prs.slide_layouts[6])
     rect(s, 0, 0, 13.333, 7.5, WHITE)
 
-    text(s, 0.32, 0.12, 12.6, 0.36, "UB MEM：百 ns 留下，核、在途和访存还给计算", 22, True, NAVY)
-    rect(s, 0.32, 0.50, 1.20, 0.035, RED)
+    text(s, 0.32, 0.12, 12.6, 0.34, "MegaMoE：AIV UB MEM 与 CCU UB MEM", 22, True, NAVY)
+    rect(s, 0.32, 0.48, 1.20, 0.035, RED)
     text(
         s,
         0.32,
-        0.56,
+        0.54,
         12.6,
         0.24,
-        "950DT · 72 Vector · Vector FP16 60 TFLOPS · UB 单向 1008 GB/s · CANN 9.2.5",
+        "DeepGEMM-Ascend fd5d22d · 32 AIC + 64 AIV · mix(1,2) · 每 AIV UB 256 KB · Dispatch 拉 FP8，Combine 回推 BF16",
         12,
         False,
         MUTED,
     )
 
-    # column headers
-    rrect(s, 0.32, 0.88, 6.28, 0.46, RED, RED, 1.0)
-    text(s, 0.32, 0.94, 6.28, 0.34, "AS IS    AIV UB MEM", 16, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-    rrect(s, 6.74, 0.88, 6.28, 0.46, TEAL, TEAL, 1.0)
-    text(s, 6.74, 0.94, 6.28, 0.34, "TO BE    CCU UB MEM", 16, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    rrect(s, 0.32, 0.86, 6.28, 0.40, RED, RED, 1.0)
+    text(s, 0.32, 0.90, 6.28, 0.32, "AS IS    AIV 做 UB MEM", 16, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    rrect(s, 6.74, 0.86, 6.28, 0.40, TEAL, TEAL, 1.0)
+    text(s, 6.74, 0.90, 6.28, 0.32, "TO BE    CCU 做 UB MEM", 16, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
 
-    # ----- row 1: cores -----
-    text(s, 0.32, 1.44, 1.15, 0.28, "占核", 14, True, NAVY)
-    rrect(s, 0.32, 1.74, 6.28, 1.72, RED_BG, "E7B4B4", 1.0)
-    rrect(s, 6.74, 1.74, 6.28, 1.72, TEAL_BG, "B7D9D6", 1.0)
+    text(s, 0.32, 1.36, 1.15, 0.26, "占核", 14, True, NAVY)
+    rrect(s, 0.32, 1.64, 6.28, 1.58, RED_BG, "E7B4B4", 1.0)
+    rrect(s, 6.74, 1.64, 6.28, 1.58, TEAL_BG, "B7D9D6", 1.0)
+    text(s, 0.48, 1.74, 5.95, 0.28, "融合核占满 32 AIC + 64 AIV", 14, True, RED)
+    text(s, 0.48, 2.06, 5.95, 1.02, "AIV1 在同一循环里做 SwiGLU、Dispatch 拉取和 Combine 回推。\nAIV0 做元数据、路由 FP4 展开，大批量时还做提前归约。\n通信没有单独占核，但 AIV1 不能同时做计算和通信。", 12, False, INK)
+    text(s, 6.90, 1.74, 5.95, 0.28, "通信离开 AIV，计算核仍做原来的计算", 14, True, TEAL)
+    text(s, 6.90, 2.06, 5.95, 1.02, "CCU 做 Dispatch、Combine 回推和 Combine 归约。\nAIV1 做 SwiGLU；传入 rms_weight 时再做 RMSNorm。\nAIV0 仍把路由 FP4 展开到 L1B。AIC 仍做 GEMM。", 12, False, INK)
 
-    cores(s, 0.48, 1.88, 64, RED, TEAL)
-    text(s, 2.20, 1.86, 4.20, 0.30, "EP64 AlltoAll    64 / 72 核", 14, True, RED)
-    text(s, 2.20, 2.16, 4.20, 0.46, "剩 8 核 · 6.7 TFLOPS\nVector 只剩 11%", 12, False, INK)
-    text(s, 0.48, 2.78, 5.95, 0.52, "红核给通信，青核才留给计算。TP8 OneShot 也要 9 核。", 11, False, MUTED)
+    text(s, 0.32, 3.34, 2.40, 0.26, "占在途", 14, True, NAVY)
+    rrect(s, 0.32, 3.62, 6.28, 1.42, RED_BG, "E7B4B4", 1.0)
+    rrect(s, 6.74, 3.62, 6.28, 1.42, TEAL_BG, "B7D9D6", 1.0)
+    text(s, 0.48, 3.72, 5.95, 0.26, "Dispatch 在途停在 AIV1 的 3 级 UB", 13, True, RED)
+    text(s, 0.48, 4.04, 5.95, 0.86, "每级只放 1 行 FP8 token。32 个 AIV1 合计最多 96 行。\n大批量且打开提前归约时，Combine 回推也只有 3 级。\nAIV1 去做 SwiGLU 时，下一块拉取会停住。", 12, False, INK)
+    text(s, 6.90, 3.72, 5.95, 0.26, "远端在途改由 CCU 维持", 13, True, TEAL)
+    text(s, 6.90, 4.04, 5.95, 0.86, "Dispatch 和 Combine 的在途不再占 AIV1 的 3 级 UB。\nAIV1 的 UB 留给 SwiGLU 和可选的 RMSNorm。\n仓内没有 CCU 实测，在途深度不写成具体笔数。", 12, False, INK)
 
-    cores(s, 6.90, 1.88, 0, RED, TEAL)
-    text(s, 8.62, 1.86, 4.20, 0.30, "通信占核    0 / 72", 14, True, TEAL)
-    text(s, 8.62, 2.16, 4.20, 0.46, "72 核全给计算\nVector 60 TFLOPS 都在", 12, False, INK)
-    text(s, 6.90, 2.78, 5.95, 0.52, "72 核全部留给计算，通信不再切走算力。", 11, False, MUTED)
+    text(s, 0.32, 5.16, 3.40, 0.26, "计算与通访存冲突", 14, True, NAVY)
+    rrect(s, 0.32, 5.44, 6.28, 1.28, RED_BG, "E7B4B4", 1.0)
+    rrect(s, 6.74, 5.44, 6.28, 1.28, TEAL_BG, "B7D9D6", 1.0)
 
-    # ----- row 2: OTSD -----
-    text(s, 0.32, 3.56, 2.40, 0.26, "占 OTSD  在途", 14, True, NAVY)
-    rrect(s, 0.32, 3.84, 6.28, 1.42, RED_BG, "E7B4B4", 1.0)
-    rrect(s, 6.74, 3.84, 6.28, 1.42, TEAL_BG, "B7D9D6", 1.0)
-
-    text(s, 0.48, 3.94, 5.95, 0.26, "打满 1008 GB/s，往返 100 ns", 12, True, RED)
-    # inflight bar
-    rect(s, 0.48, 4.26, 5.95, 0.28, "F3D6D2")
-    rect(s, 0.48, 4.26, 5.95, 0.28, RED)
-    text(s, 0.48, 4.26, 5.95, 0.28, "在途至少 101 KB", 12, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-    text(s, 0.48, 4.60, 5.95, 0.52, "4 KB 事务约 25 笔，64 B 约 1575 笔。\n在途由 Vector 核发出：加在途就要加核。", 12, False, INK)
-
-    text(s, 6.90, 3.94, 5.95, 0.26, "同样要 101 KB 在途", 12, True, TEAL)
-    rect(s, 6.90, 4.26, 5.95, 0.28, TEAL)
-    text(s, 6.90, 4.26, 5.95, 0.28, "Loop 68  ·  Channel 120", 12, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-    text(s, 6.90, 4.60, 5.95, 0.52, "在途由 CCU 并发扛住。\nVector 核自己的在途留给计算。", 12, False, INK)
-
-    # ----- row 3: memory conflict -----
-    text(s, 0.32, 5.36, 3.20, 0.26, "计算–通信访存冲突", 14, True, NAVY)
-    rrect(s, 0.32, 5.64, 6.28, 1.22, RED_BG, "E7B4B4", 1.0)
-    rrect(s, 6.74, 5.64, 6.28, 1.22, TEAL_BG, "B7D9D6", 1.0)
-
-    # left path
-    box_y = 5.76
-    for i, (lab, col) in enumerate((("GM", NAVY), ("UB", RED), ("远端", NAVY))):
-        x = 0.48 + i * 1.15
-        rrect(s, x, box_y, 0.92, 0.36, WHITE, col, 1.0)
-        text(s, x, box_y, 0.92, 0.36, lab, 11, True, col, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    box_y = 5.56
+    for i, (lab, col) in enumerate((("对端 GM", NAVY), ("AIV1 UB", RED), ("本地环缓", NAVY))):
+        x = 0.48 + i * 1.85
+        rrect(s, x, box_y, 1.55, 0.32, WHITE, col, 1.0)
+        text(s, x, box_y, 1.55, 0.32, lab, 11, True, col, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
         if i < 2:
-            text(s, x + 0.90, box_y, 0.28, 0.36, "→", 14, True, RED, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-    text(s, 3.95, 5.74, 2.45, 0.40, "AllReduce n=8\n28 次访问", 12, True, RED, PP_ALIGN.LEFT, MSO_ANCHOR.MIDDLE)
-    text(s, 0.48, 6.20, 5.95, 0.54, "每笔经 256 KB UB 中转。软同步反复把 flag 拷进 UB。\n通信和计算抢 HBM，也抢同一块 UB。", 11, False, INK)
+            text(s, x + 1.52, box_y, 0.32, 0.32, "→", 14, True, RED, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    text(s, 0.48, 5.96, 5.95, 0.64, "Dispatch 经 MTE2 进 UB，再经 MTE3 写本地。Combine 回推反向走同一块 UB。SwiGLU 也用这块 UB。", 12, False, INK)
 
-    for i, (lab, col) in enumerate((("远端", NAVY), ("MS 4KB", TEAL), ("HBM", NAVY))):
-        x = 6.90 + i * 1.20
-        rrect(s, x, box_y, 0.98, 0.36, WHITE, col, 1.0)
-        text(s, x, box_y, 0.98, 0.36, lab, 11, True, col, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    for i, (lab, col) in enumerate((("对端 GM", NAVY), ("CCU", TEAL), ("本地环缓", NAVY))):
+        x = 6.90 + i * 1.85
+        rrect(s, x, box_y, 1.55, 0.32, WHITE, col, 1.0)
+        text(s, x, box_y, 1.55, 0.32, lab, 11, True, col, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
         if i < 2:
-            text(s, x + 0.96, box_y, 0.26, 0.36, "→", 14, True, TEAL, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
-    text(s, 10.50, 5.74, 2.30, 0.40, "同一 AllReduce\n9 次访问", 12, True, TEAL, PP_ALIGN.LEFT, MSO_ANCHOR.MIDDLE)
-    text(s, 6.90, 6.20, 5.95, 0.54, "归约落在片上 MemorySlice。\n官方口径：AllReduce 访存约降一个数量级。", 11, False, INK)
+            text(s, x + 1.52, box_y, 0.32, 0.32, "→", 14, True, TEAL, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    text(s, 6.90, 5.96, 5.95, 0.64, "CCU 按 UB MEM 读写对称内存。AIV1 的 UB 不再给远端拷贝中转。链路字节数不变，回推仍是拉取的 2 倍。", 12, False, INK)
 
     text(
         s,
         0.32,
-        6.96,
+        6.84,
         12.70,
         0.22,
-        "AIV 用核、用在途、用 UB 换百 ns。CCU 接上 UB MEM 后，百 ns 还在，这三样还给计算。",
+        "刷新依据是 MegaMoE 源码路径。CCU 支持 UB MEM 仍是假设，不是当前仓库里的实现。",
         13,
         True,
         NAVY,
@@ -190,11 +160,11 @@ def build():
     text(
         s,
         0.32,
-        7.20,
+        7.10,
         12.70,
-        0.22,
-        "示意口径：往返按百 ns 取 100 ns。当前基线 CCU 仅 UB_CTP；TO BE 指 CCU 支持 UB MEM。CCU 仍受 Channel 120、AlltoAllV 建议 ≤16P 约束。",
-        10,
+        0.28,
+        "AS IS：AIV1 用 MTE2/MTE3 直接读写对端对称内存。TO BE：CCU 接手 Dispatch、Combine 回推和归约。物理搬运仍在。",
+        11,
         False,
         MUTED,
     )

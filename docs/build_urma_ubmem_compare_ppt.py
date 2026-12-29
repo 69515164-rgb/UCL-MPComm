@@ -160,10 +160,68 @@ def build():
 
     rect(slide, 0.38, 7.18, 12.55, 0.01, LINE)
     text(slide, 0.38, 7.22, 10.4, 0.22, "依据昇腾 950 架构白皮书 4.6 节。同步指指令语义，远端访问仍经过 UB 链路。", size=10, color=MUTED)
-    text(slide, 10.6, 7.22, 2.3, 0.22, "1 / 1", size=10, color=MUTED, align=PP_ALIGN.RIGHT)
+    text(slide, 10.6, 7.22, 2.3, 0.22, "1 / 2", size=10, color=MUTED, align=PP_ALIGN.RIGHT)
+
+    add_endpoint_slide(prs)
 
     prs.save(OUT)
     print(OUT)
+
+
+def add_endpoint_slide(prs):
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    rect(slide, 0, 0, SLIDE_W, SLIDE_H, WHITE)
+    rect(slide, 0, 0, SLIDE_W, 0.08, RED)
+    rect(slide, 0.38, 0.22, 0.08, 0.30, RED)
+    text(slide, 0.58, 0.16, 11.2, 0.34, "URMA 与 UB Memory：收发两端与优劣势", size=22, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
+    text(slide, 0.58, 0.50, 12.2, 0.22, "发送端负责发起。接收端在 Write 和 Store 路径上主要是内存被访问，核不必亲自搬运。", size=12, color=MUTED, anchor=MSO_ANCHOR.MIDDLE)
+
+    text(slide, 0.38, 0.80, 2.4, 0.22, "收发两端", size=14, bold=True, color=NAVY)
+
+    rrect(slide, 0.38, 1.06, 6.22, 2.42, WHITE, RED, 1.15)
+    rect(slide, 0.38, 1.06, 6.22, 0.32, RED)
+    text(slide, 0.52, 1.06, 5.9, 0.32, "URMA", size=14, bold=True, color=WHITE, anchor=MSO_ANCHOR.MIDDLE)
+    text(slide, 0.52, 1.44, 1.1, 0.22, "发送端", size=12, bold=True, color=RED)
+    text(slide, 1.60, 1.44, 4.8, 0.70, "填写源地址、目的地址、长度和操作，写入 Jetty 后敲 Doorbell。提交后发送端可以继续计算，完成时本端看到 CQE。", size=11, color=INK)
+    text(slide, 0.52, 2.18, 1.1, 0.22, "接收端", size=12, bold=True, color=RED)
+    text(slide, 1.60, 2.18, 4.8, 1.16, "Write 把数据写入对端内存，对端核不必参与搬运。Write with Notify 或立即数用来通知对端。Send 是消息语义，接收端要先准备接收。Read 由发起端取回数据，对端只提供内存。", size=11, color=INK)
+
+    rrect(slide, 6.74, 1.06, 6.22, 2.42, WHITE, TEAL, 1.15)
+    rect(slide, 6.74, 1.06, 6.22, 0.32, TEAL)
+    text(slide, 6.88, 1.06, 5.9, 0.32, "UB Memory", size=14, bold=True, color=WHITE, anchor=MSO_ANCHOR.MIDDLE)
+    text(slide, 6.88, 1.44, 1.1, 0.22, "发起端", size=12, bold=True, color=TEAL)
+    text(slide, 7.96, 1.44, 4.8, 0.70, "Core 发出 Load、Store 或 Atomic。Memory Decoder 解析目标节点和地址，这次访问完成前，发起端的这条操作不返回。", size=11, color=INK)
+    text(slide, 6.88, 2.18, 1.1, 0.22, "对端", size=12, bold=True, color=TEAL)
+    text(slide, 7.96, 2.18, 4.8, 1.16, "对端 UMMU 做地址翻译和权限检查后，直接读写对端内存。对端核不必发起接收。普通 Store 不会自动通知对端；对端要知道数据到达，还要再看标志或原子变量。", size=11, color=INK)
+
+    text(slide, 0.38, 3.58, 3.2, 0.22, "优劣势对比", size=14, bold=True, color=NAVY)
+    headers = ["维度", "URMA 优势", "URMA 劣势", "UB Memory 优势", "UB Memory 劣势"]
+    rows = [
+        ("发起端", "提交后可以继续计算", "要管理队列、Doorbell 和未完成请求", "按地址直接读写，路径短", "这次访存完成前，发起操作不返回"),
+        ("接收端", "Notify 可明确告诉对端数据已到", "Send 要求接收端先准备接收", "对端核不必参与搬运", "普通写不带到达通知，对端要自己观察"),
+        ("完成同步", "CQE 把提交和完成分开，便于批量等待", "软件要轮询或等待完成队列", "完成点清楚，就是这次访存返回", "远端时延落在发起这条指令的执行流上"),
+        ("数据粒度", "一段描述符适合大块搬运", "很小的读写也要走队列提交", "适合标志位、原子量和细粒度访问", "每次访问都要等远端返回，单次开销相对更高"),
+        ("可靠性组网", "RTP 可端到端重传；异步访问可走 UBoE", "CTP 不提供端到端重传，Port 能力也不同", "权限检查后直接访问共享地址空间", "白皮书未单列与 RTP 对等的端到端重传模式"),
+        ("更合适场景", "大块通信，以及提交后还要继续计算", "队列和完成处理带来额外软件步骤", "细粒度共享、标志同步、原子更新", "发起端会被远端访问时延拖住"),
+    ]
+    col_w = [1.28, 2.28, 2.42, 2.55, 2.42]
+    x0, y0, rh = 0.38, 3.84, 0.50
+    rect(slide, x0, y0, sum(col_w), 0.30, NAVY)
+    xx = x0
+    for w, label in zip(col_w, headers):
+        text(slide, xx + 0.05, y0, w - 0.08, 0.30, label, size=10, bold=True, color=WHITE, anchor=MSO_ANCHOR.MIDDLE)
+        xx += w
+    for r, row in enumerate(rows):
+        y = y0 + 0.30 + r * rh
+        rect(slide, x0, y, sum(col_w), rh, WHITE if r % 2 == 0 else GRAY_BG, LINE, 0.5)
+        xx = x0
+        for c, (w, val) in enumerate(zip(col_w, row)):
+            text(slide, xx + 0.05, y, w - 0.08, rh, val, size=9, bold=(c == 0), color=INK, anchor=MSO_ANCHOR.MIDDLE)
+            xx += w
+
+    rect(slide, 0.38, 7.18, 12.55, 0.01, LINE)
+    text(slide, 0.38, 7.22, 10.6, 0.22, "依据昇腾 950 架构白皮书 4.6 节。优劣势按语义和操作集合归纳，不是实测时延或带宽。", size=10, color=MUTED)
+    text(slide, 10.6, 7.22, 2.3, 0.22, "2 / 2", size=10, color=MUTED, align=PP_ALIGN.RIGHT)
 
 
 if __name__ == "__main__":

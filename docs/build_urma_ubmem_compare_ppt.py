@@ -90,6 +90,17 @@ def chip(slide, x, y, w, h, label, fill, fg=WHITE, size=10):
     text(slide, x + 0.03, y, w - 0.06, h, label, size=size, bold=True, color=fg, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
 
 
+def arrow(slide, x, y, w, h, fill, left=False):
+    shape = slide.shapes.add_shape(
+        MSO_SHAPE.LEFT_ARROW if left else MSO_SHAPE.RIGHT_ARROW,
+        Inches(x), Inches(y), Inches(w), Inches(h),
+    )
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = rgb(fill)
+    shape.line.fill.background()
+    return shape
+
+
 def build():
     prs = Presentation()
     prs.slide_width = Inches(SLIDE_W)
@@ -173,54 +184,63 @@ def add_endpoint_slide(prs):
     rect(slide, 0, 0, SLIDE_W, SLIDE_H, WHITE)
     rect(slide, 0, 0, SLIDE_W, 0.08, RED)
     rect(slide, 0.38, 0.22, 0.08, 0.30, RED)
-    text(slide, 0.58, 0.16, 11.2, 0.34, "URMA 与 UB Memory：收发两端与优劣势", size=22, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
-    text(slide, 0.58, 0.50, 12.2, 0.22, "发送端负责发起。接收端在 Write 和 Store 路径上主要是内存被访问，核不必亲自搬运。", size=12, color=MUTED, anchor=MSO_ANCHOR.MIDDLE)
+    text(slide, 0.58, 0.16, 11.4, 0.34, "URMA 与 UB Memory：收发交互与优劣势", size=22, bold=True, color=INK, anchor=MSO_ANCHOR.MIDDLE)
+    text(slide, 0.58, 0.50, 12.2, 0.22, "上图按时间向下画出发送端和对端的交互。下表从通信步骤、时延开销、吞吐、资源占用、可用性比较。", size=12, color=MUTED, anchor=MSO_ANCHOR.MIDDLE)
 
-    text(slide, 0.38, 0.80, 2.4, 0.22, "收发两端", size=14, bold=True, color=NAVY)
+    def panel(x, title, fill, left_name, right_name):
+        rrect(slide, x, 0.80, 6.22, 3.18, WHITE, fill, 1.15)
+        rect(slide, x, 0.80, 6.22, 0.30, fill)
+        text(slide, x + 0.12, 0.80, 5.98, 0.30, title, size=13, bold=True, color=WHITE, anchor=MSO_ANCHOR.MIDDLE)
+        chip(slide, x + 0.28, 1.18, 1.70, 0.28, left_name, fill, WHITE, 10)
+        chip(slide, x + 4.24, 1.18, 1.70, 0.28, right_name, NAVY, WHITE, 10)
+        rect(slide, x + 1.10, 1.46, 0.015, 2.36, LINE)
+        rect(slide, x + 5.06, 1.46, 0.015, 2.36, LINE)
 
-    rrect(slide, 0.38, 1.06, 6.22, 2.42, WHITE, RED, 1.15)
-    rect(slide, 0.38, 1.06, 6.22, 0.32, RED)
-    text(slide, 0.52, 1.06, 5.9, 0.32, "URMA", size=14, bold=True, color=WHITE, anchor=MSO_ANCHOR.MIDDLE)
-    text(slide, 0.52, 1.44, 1.1, 0.22, "发送端", size=12, bold=True, color=RED)
-    text(slide, 1.60, 1.44, 4.8, 0.70, "填写源地址、目的地址、长度和操作，写入 Jetty 后敲 Doorbell。提交后发送端可以继续计算，完成时本端看到 CQE。", size=11, color=INK)
-    text(slide, 0.52, 2.18, 1.1, 0.22, "接收端", size=12, bold=True, color=RED)
-    text(slide, 1.60, 2.18, 4.8, 1.16, "Write 把数据写入对端内存，对端核不必参与搬运。Write with Notify 或立即数用来通知对端。Send 是消息语义，接收端要先准备接收。Read 由发起端取回数据，对端只提供内存。", size=11, color=INK)
+    def msg(x, y, label, fill, left=False):
+        arrow(slide, x + 1.18, y, 3.80, 0.16, fill, left=left)
+        text(slide, x + 1.28, y - 0.18, 3.60, 0.18, label, size=9, bold=True, color=INK, align=PP_ALIGN.CENTER)
 
-    rrect(slide, 6.74, 1.06, 6.22, 2.42, WHITE, TEAL, 1.15)
-    rect(slide, 6.74, 1.06, 6.22, 0.32, TEAL)
-    text(slide, 6.88, 1.06, 5.9, 0.32, "UB Memory", size=14, bold=True, color=WHITE, anchor=MSO_ANCHOR.MIDDLE)
-    text(slide, 6.88, 1.44, 1.1, 0.22, "发起端", size=12, bold=True, color=TEAL)
-    text(slide, 7.96, 1.44, 4.8, 0.70, "Core 发出 Load、Store 或 Atomic。Memory Decoder 解析目标节点和地址，这次访问完成前，发起端的这条操作不返回。", size=11, color=INK)
-    text(slide, 6.88, 2.18, 1.1, 0.22, "对端", size=12, bold=True, color=TEAL)
-    text(slide, 7.96, 2.18, 4.8, 1.16, "对端 UMMU 做地址翻译和权限检查后，直接读写对端内存。对端核不必发起接收。普通 Store 不会自动通知对端；对端要知道数据到达，还要再看标志或原子变量。", size=11, color=INK)
+    panel(0.38, "URMA    Write 路径", RED, "发送端", "接收端")
+    text(slide, 0.48, 1.50, 1.28, 0.34, "写 SQE\n敲 Doorbell", size=9, color=INK, align=PP_ALIGN.CENTER)
+    msg(0.38, 1.98, "Write 数据写入对端内存", RED)
+    msg(0.38, 2.40, "Notify 或立即数，可选", GOLD)
+    msg(0.38, 2.82, "CQE 回到发送端", TEAL, left=True)
+    text(slide, 4.55, 3.08, 1.85, 0.36, "对端核按通知\n或标志读取", size=9, color=INK, align=PP_ALIGN.CENTER)
+    text(slide, 0.50, 3.50, 2.50, 0.28, "提交后发送端可继续计算", size=9, color=MUTED)
 
-    text(slide, 0.38, 3.58, 3.2, 0.22, "优劣势对比", size=14, bold=True, color=NAVY)
-    headers = ["维度", "URMA 优势", "URMA 劣势", "UB Memory 优势", "UB Memory 劣势"]
+    panel(6.74, "UB Memory    Store 路径", TEAL, "发起端", "对端内存")
+    text(slide, 6.84, 1.52, 1.40, 0.28, "发出 Store", size=9, color=INK, align=PP_ALIGN.CENTER)
+    msg(6.74, 2.08, "Decoder 解析后写入对端内存", TEAL)
+    msg(6.74, 2.56, "访问完成，Store 返回", NAVY, left=True)
+    text(slide, 10.95, 2.92, 1.85, 0.40, "对端核不必接收\n普通写不带通知", size=9, color=INK, align=PP_ALIGN.CENTER)
+    text(slide, 6.86, 3.42, 2.60, 0.28, "发起端等到这次写完成", size=9, color=MUTED)
+
+    text(slide, 0.38, 4.08, 3.2, 0.22, "优劣势对比", size=14, bold=True, color=NAVY)
+    headers = ["角度", "URMA 优势", "URMA 劣势", "UB Memory 优势", "UB Memory 劣势"]
     rows = [
-        ("发起端", "提交后可以继续计算", "要管理队列、Doorbell 和未完成请求", "按地址直接读写，路径短", "这次访存完成前，发起操作不返回"),
-        ("接收端", "Notify 可明确告诉对端数据已到", "Send 要求接收端先准备接收", "对端核不必参与搬运", "普通写不带到达通知，对端要自己观察"),
-        ("完成同步", "CQE 把提交和完成分开，便于批量等待", "软件要轮询或等待完成队列", "完成点清楚，就是这次访存返回", "远端时延落在发起这条指令的执行流上"),
-        ("数据粒度", "一段描述符适合大块搬运", "很小的读写也要走队列提交", "适合标志位、原子量和细粒度访问", "每次访问都要等远端返回，单次开销相对更高"),
-        ("可靠性组网", "RTP 可端到端重传；异步访问可走 UBoE", "CTP 不提供端到端重传，Port 能力也不同", "权限检查后直接访问共享地址空间", "白皮书未单列与 RTP 对等的端到端重传模式"),
-        ("更合适场景", "大块通信，以及提交后还要继续计算", "队列和完成处理带来额外软件步骤", "细粒度共享、标志同步、原子更新", "发起端会被远端访问时延拖住"),
+        ("主从通信步骤", "提交和完成分开，发送端提交后可离开", "步骤多：SQE、Doorbell、搬运、CQE；Send 还要先挂接收", "发起端一步发出 Load / Store / Atomic", "数据到达和对端可见要另做标志同步"),
+        ("时延开销", "搬运时延不必堵在提交动作上", "每次都有队列、Doorbell、CQE 开销，小消息更明显", "没有队列提交和 CQE 往返", "远端访问时延落在发起指令上，完成前不返回"),
+        ("吞吐", "可连续提交多笔在途请求，适合大块搬运", "在途深度受队列和完成处理限制", "细粒度访问不必为每段数据建描述符", "同步逐笔等待会限制在途深度，大块吞吐吃亏"),
+        ("资源占用", "搬运由 URMA 硬件执行，计算核提交后可离开", "占用 Jetty、完成队列和工作区", "不占用 Jetty 和完成队列", "占用发起核的执行流和在途访存"),
+        ("可用性", "RTP 可端到端重传；Notify 让对端知道完成；可走 UBoE", "CTP 无端到端重传；依赖队列和已注册内存", "权限检查后即可按地址访问共享内存", "白皮书未单列与 RTP 对等的重传；普通写无到达通知"),
     ]
-    col_w = [1.28, 2.28, 2.42, 2.55, 2.42]
-    x0, y0, rh = 0.38, 3.84, 0.50
-    rect(slide, x0, y0, sum(col_w), 0.30, NAVY)
+    col_w = [1.42, 2.28, 2.42, 2.48, 2.35]
+    x0, y0, rh = 0.38, 4.34, 0.52
+    rect(slide, x0, y0, sum(col_w), 0.28, NAVY)
     xx = x0
     for w, label in zip(col_w, headers):
-        text(slide, xx + 0.05, y0, w - 0.08, 0.30, label, size=10, bold=True, color=WHITE, anchor=MSO_ANCHOR.MIDDLE)
+        text(slide, xx + 0.04, y0, w - 0.06, 0.28, label, size=10, bold=True, color=WHITE, anchor=MSO_ANCHOR.MIDDLE)
         xx += w
     for r, row in enumerate(rows):
-        y = y0 + 0.30 + r * rh
+        y = y0 + 0.28 + r * rh
         rect(slide, x0, y, sum(col_w), rh, WHITE if r % 2 == 0 else GRAY_BG, LINE, 0.5)
         xx = x0
         for c, (w, val) in enumerate(zip(col_w, row)):
-            text(slide, xx + 0.05, y, w - 0.08, rh, val, size=9, bold=(c == 0), color=INK, anchor=MSO_ANCHOR.MIDDLE)
+            text(slide, xx + 0.04, y, w - 0.06, rh, val, size=9, bold=(c == 0), color=INK, anchor=MSO_ANCHOR.MIDDLE)
             xx += w
 
     rect(slide, 0.38, 7.18, 12.55, 0.01, LINE)
-    text(slide, 0.38, 7.22, 10.6, 0.22, "依据昇腾 950 架构白皮书 4.6 节。优劣势按语义和操作集合归纳，不是实测时延或带宽。", size=10, color=MUTED)
+    text(slide, 0.38, 7.22, 10.6, 0.22, "依据昇腾 950 架构白皮书 4.6 节。时延和吞吐只比较开销来源，不给实测数字。", size=10, color=MUTED)
     text(slide, 10.6, 7.22, 2.3, 0.22, "2 / 2", size=10, color=MUTED, align=PP_ALIGN.RIGHT)
 
 

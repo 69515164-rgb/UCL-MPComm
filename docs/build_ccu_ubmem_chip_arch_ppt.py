@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chip architecture slides: CCU issues UB Memory for MegaMoE."""
+"""Huawei-template slides: CCU Load/Store via UB Memory Decoder, data lands in HBM."""
 
 from pathlib import Path
 
@@ -13,13 +13,15 @@ from pptx.util import Emu, Inches, Pt
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "ccu-ubmem-chip-arch.pptx"
+LOGO = ROOT / "assets" / "huawei-logo.png"
 FONT = "Noto Sans CJK SC"
 
 INK, RED, NAVY = "181C23", "C7000B", "1F4E79"
 WHITE, MUTED, LINE = "FFFFFF", "5C6570", "D9DDE3"
 TEAL, GOLD = "0E7A76", "8A5A12"
-TEAL_BG, RED_BG, NAVY_BG, GOLD_BG = "E7F4F3", "FDECEC", "E8EEF5", "F8F1E3"
-SLATE = "EEF1F4"
+AI_BG, IO_BG, GM_BG = "E8EEF5", "F4F6F8", "D9E6F5"
+D2D_BG, HILINK, MS_BG = "F8E8C8", "D6EAF8", "FFF6E8"
+PALE, TEAL_BG, RED_BG = "F8F1F1", "E7F4F3", "FDECEC"
 
 
 def rgb(value):
@@ -59,6 +61,22 @@ def text(slide, x, y, w, h, value, size=12, bold=False, color=INK, align=PP_ALIG
     return box
 
 
+def rich(slide, x, y, w, h, parts):
+    box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+    frame = box.text_frame
+    frame.clear()
+    frame.word_wrap = False
+    frame.vertical_anchor = MSO_ANCHOR.MIDDLE
+    for margin in ("margin_left", "margin_right", "margin_top", "margin_bottom"):
+        setattr(frame, margin, Emu(0))
+    p = frame.paragraphs[0]
+    for value, size, bold, color in parts:
+        run = p.add_run()
+        run.text = value
+        set_font(run, size, bold, color)
+    return box
+
+
 def rect(slide, x, y, w, h, fill, line=None, lw=0.75):
     shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h))
     shape.fill.solid()
@@ -71,7 +89,7 @@ def rect(slide, x, y, w, h, fill, line=None, lw=0.75):
     return shape
 
 
-def rrect(slide, x, y, w, h, fill, line=None, lw=1.0, radius=0.08):
+def rrect(slide, x, y, w, h, fill, line=None, lw=1.0):
     shape = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h))
     shape.fill.solid()
     shape.fill.fore_color.rgb = rgb(fill)
@@ -80,18 +98,13 @@ def rrect(slide, x, y, w, h, fill, line=None, lw=1.0, radius=0.08):
     else:
         shape.line.color.rgb = rgb(line)
         shape.line.width = Pt(lw)
-    shape.adjustments[0] = radius
+    shape.adjustments[0] = 0.08
     return shape
 
 
-def chip(slide, x, y, w, h, label, fill, fg=WHITE, size=11):
-    rrect(slide, x, y, w, h, fill, radius=0.12)
-    text(slide, x + 0.04, y, w - 0.08, h, label, size=size, bold=True, color=fg, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
-
-
-def box(slide, x, y, w, h, label, fill, fg, line, size=11):
-    rrect(slide, x, y, w, h, fill, line, 1.15, 0.10)
-    text(slide, x + 0.04, y, w - 0.08, h, label, size=size, bold=True, color=fg, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+def label_box(slide, x, y, w, h, value, fill, fg, line, size=11):
+    rrect(slide, x, y, w, h, fill, line, 1.05)
+    text(slide, x + 0.03, y, w - 0.06, h, value, size=size, bold=True, color=fg, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
 
 
 def arrow_right(slide, x, y, w, h, fill):
@@ -118,164 +131,168 @@ def arrow_down(slide, x, y, w, h, fill):
     return shape
 
 
-def arrow_up(slide, x, y, w, h, fill):
-    shape = slide.shapes.add_shape(MSO_SHAPE.UP_ARROW, Inches(x), Inches(y), Inches(w), Inches(h))
-    shape.fill.solid()
-    shape.fill.fore_color.rgb = rgb(fill)
-    shape.line.fill.background()
-    return shape
+def chrome(slide, page, title_left, title_red, foot):
+    rich(slide, 0.38, 0.10, 12.5, 0.36, [(title_left, 20, True, INK), (title_red, 20, True, RED)])
+    rect(slide, 0.38, 0.50, 0.86, 0.04, RED)
+    rect(slide, 0.38, 6.92, 12.55, 0.012, LINE)
+    text(slide, 0.38, 7.02, 0.42, 0.28, f"{page:02d}", 12, True, RED, anchor=MSO_ANCHOR.MIDDLE)
+    text(slide, 0.84, 7.02, 10.6, 0.28, foot, 11, False, MUTED, anchor=MSO_ANCHOR.MIDDLE)
+    if LOGO.exists():
+        slide.shapes.add_picture(str(LOGO), Inches(11.85), Inches(6.94), Inches(1.05), Inches(0.24))
 
 
-def header(slide, title, subtitle):
+def judgment(slide, line1, line2):
+    rect(slide, 0.38, 6.22, 0.08, 0.58, RED)
+    rect(slide, 0.46, 6.22, 12.47, 0.58, PALE)
+    text(slide, 0.62, 6.24, 12.2, 0.54, f"{line1}\n{line2}", 12, True, INK, anchor=MSO_ANCHOR.MIDDLE)
+
+
+def legend(slide, x, y):
+    rect(slide, x, y + 0.06, 0.22, 0.10, RED)
+    text(slide, x + 0.28, y, 0.70, 0.22, "请求", 11, True, RED, anchor=MSO_ANCHOR.MIDDLE)
+    rect(slide, x + 1.05, y + 0.06, 0.22, 0.10, TEAL)
+    text(slide, x + 1.33, y, 0.70, 0.22, "数据", 11, True, TEAL, anchor=MSO_ANCHOR.MIDDLE)
+    rect(slide, x + 2.10, y + 0.06, 0.22, 0.10, GOLD)
+    text(slide, x + 2.38, y, 0.90, 0.22, "归约", 11, True, GOLD, anchor=MSO_ANCHOR.MIDDLE)
+
+
+def slide_arch(prs):
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
     rect(slide, 0, 0, 13.333, 7.5, WHITE)
-    text(slide, 0.28, 0.10, 12.7, 0.32, title, 22, True, NAVY)
-    rect(slide, 0.28, 0.44, 1.10, 0.03, RED)
-    text(slide, 0.28, 0.50, 12.7, 0.22, subtitle, 12, False, MUTED)
+    chrome(
+        slide, 1,
+        "CCU 向 Decoder 发请求，",
+        "大块数据直接落本卡 HBM",
+        "方案图    ·    最优实现    ·    一侧示意，另一侧对称    ·    MemorySlice 只给归约",
+    )
+    legend(slide, 0.40, 0.60)
 
+    rrect(slide, 0.28, 0.92, 8.95, 5.10, "F7F9FB", "D5DCE3", 1.0)
+    text(slide, 0.42, 0.98, 1.40, 0.22, "本卡", 12, True, MUTED)
 
-def build_arch(slide):
-    header(
+    label_box(slide, 0.48, 2.55, 1.32, 1.70, "HBM", GM_BG, NAVY, NAVY, 16)
+    text(slide, 0.48, 4.30, 1.32, 0.20, "Memory IF", 10, True, TEAL, PP_ALIGN.CENTER)
+
+    rrect(slide, 2.10, 2.05, 1.88, 2.55, AI_BG, NAVY, 1.15)
+    text(slide, 2.16, 2.12, 1.76, 0.22, "AI Die", 12, True, NAVY, PP_ALIGN.CENTER)
+    label_box(slide, 2.24, 2.44, 1.60, 0.85, "NoC", WHITE, NAVY, NAVY, 16)
+    label_box(slide, 2.24, 3.42, 1.60, 0.70, "计算核", WHITE, MUTED, "C5CDD6", 13)
+
+    rect(slide, 4.28, 2.70, 0.50, 1.20, D2D_BG, GOLD, 1.0)
+    text(slide, 4.28, 2.70, 0.50, 1.20, "D2D", 12, True, GOLD, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+
+    rrect(slide, 5.00, 1.22, 4.02, 4.55, IO_BG, "B7C0CA", 1.15)
+    text(slide, 5.12, 1.28, 1.40, 0.22, "IO Die", 12, True, NAVY)
+
+    rrect(slide, 5.16, 1.56, 3.70, 1.28, RED_BG, RED, 1.1)
+    text(slide, 5.24, 1.60, 0.70, 0.22, "CCU", 12, True, RED)
+    label_box(slide, 5.24, 1.86, 1.70, 0.40, "请求引擎", WHITE, RED, RED, 12)
+    label_box(slide, 7.04, 1.86, 1.70, 0.40, "在途表", WHITE, RED, RED, 12)
+    label_box(slide, 5.24, 2.34, 1.70, 0.40, "Fence / Event", WHITE, RED, RED, 11)
+    label_box(slide, 7.04, 2.34, 1.70, 0.40, "token", WHITE, RED, RED, 12)
+
+    label_box(slide, 5.16, 3.20, 1.70, 0.95, "Decoder", MS_BG, GOLD, GOLD, 14)
+    label_box(slide, 7.16, 3.20, 1.70, 0.95, "Port", HILINK, NAVY, NAVY, 14)
+    label_box(slide, 5.16, 4.40, 3.70, 0.70, "MemorySlice 4 KB    仅归约", WHITE, GOLD, GOLD, 13)
+
+    # request drops from CCU into Decoder, then to Port
+    arrow_down(slide, 5.90, 2.88, 0.18, 0.28, RED)
+    arrow_right(slide, 6.90, 3.52, 0.22, 0.16, RED)
+
+    # data stays on one horizontal line: HBM -> AI Die -> D2D -> Decoder -> Port
+    arrow_right(slide, 1.84, 3.52, 0.24, 0.18, TEAL)
+    arrow_right(slide, 4.00, 3.52, 0.26, 0.18, TEAL)
+    arrow_right(slide, 4.80, 3.52, 0.32, 0.18, TEAL)
+    arrow_right(slide, 6.90, 3.72, 0.22, 0.16, TEAL)
+
+    rrect(slide, 9.42, 0.92, 3.58, 5.10, "F7F9FB", "D5DCE3", 1.0)
+    text(slide, 9.56, 0.98, 1.40, 0.22, "对端", 12, True, MUTED)
+    label_box(slide, 9.64, 3.20, 1.42, 0.95, "Port", HILINK, NAVY, NAVY, 14)
+    label_box(slide, 11.32, 3.20, 1.46, 0.95, "UMMU", MS_BG, GOLD, GOLD, 14)
+    label_box(slide, 10.30, 4.55, 1.85, 1.15, "对端 HBM", GM_BG, NAVY, NAVY, 15)
+    arrow_right(slide, 11.10, 3.55, 0.18, 0.16, TEAL)
+    arrow_down(slide, 11.90, 4.20, 0.18, 0.30, TEAL)
+
+    arrow_right(slide, 9.08, 3.55, 0.30, 0.18, TEAL)
+    text(slide, 8.98, 3.78, 0.50, 0.20, "UB", 10, True, TEAL, PP_ALIGN.CENTER)
+
+    judgment(
         slide,
-        "CCU 支持 UB MEM：芯片架构",
-        "按昇腾 950 白皮书的 Die 划分。CCU 仍在 IO Die，新增 UB MEM 发射口。假设路径，仓内无实测。",
+        "CCU 发出带地址、长度和 token 的 Load/Store。Decoder 解析目的节点。",
+        "数据在本卡 HBM 与 Port 之间直达。MemorySlice 只给归约。",
     )
 
-    # Local package
-    rrect(slide, 0.28, 0.82, 9.70, 6.22, SLATE, "C5CDD6", 1.25, 0.04)
-    text(slide, 0.42, 0.90, 4.2, 0.26, "本卡  昇腾 950", 14, True, NAVY)
 
-    # AI Die
-    rrect(slide, 0.46, 1.24, 5.86, 2.92, WHITE, NAVY, 1.25, 0.05)
-    text(slide, 0.58, 1.30, 2.4, 0.24, "AI Die", 13, True, NAVY)
-    text(slide, 3.20, 1.30, 2.96, 0.24, "32 AIC + 64 AIV", 11, False, MUTED, PP_ALIGN.RIGHT)
-
-    box(slide, 0.62, 1.62, 1.76, 1.10, "AIC\nLinear1 / Linear2\n读本地环缓", NAVY_BG, NAVY, NAVY, 12)
-    box(slide, 2.50, 1.62, 1.76, 1.10, "AIV0\nFP4 展开\n写 L1B", GOLD_BG, GOLD, GOLD, 12)
-    box(slide, 4.38, 1.62, 1.76, 1.10, "AIV1\nSwiGLU\nRMSNorm", GOLD_BG, GOLD, GOLD, 12)
-
-    box(slide, 0.62, 2.86, 2.64, 0.56, "AIV1 Unified Buffer\n256 KB，只给计算", GOLD_BG, GOLD, GOLD, 11)
-    box(slide, 3.40, 2.86, 2.74, 0.56, "L2 Cache  128 MB\n服务 AIC / AIV", NAVY_BG, NAVY, NAVY, 11)
-    text(slide, 0.62, 3.50, 5.52, 0.50, "AIC 等环缓块就绪后再读。AIV1 只做本地计算和写回。", 12, False, INK)
-
-    # GM
-    rrect(slide, 0.46, 4.30, 5.86, 1.28, WHITE, NAVY, 1.25, 0.05)
-    text(slide, 0.58, 4.36, 3.2, 0.22, "片上内存 / GM", 13, True, NAVY)
-    chip(slide, 0.62, 4.66, 1.76, 0.74, "routed.l1_acts\nDispatch 环缓", NAVY, WHITE, 11)
-    chip(slide, 2.50, 4.66, 1.76, 0.74, "routed.l2_acts\nSwiGLU 输出", GOLD, WHITE, 11)
-    chip(slide, 4.38, 4.66, 1.76, 0.74, "combine_input\n元数据 / 标志", TEAL, WHITE, 11)
-
-    # IO Die
-    rrect(slide, 6.86, 1.24, 2.92, 4.34, WHITE, TEAL, 1.25, 0.05)
-    text(slide, 6.98, 1.30, 2.68, 0.24, "IO Die", 13, True, TEAL)
-
-    box(slide, 7.02, 1.60, 2.60, 0.42, "STARS  调度 CCU", NAVY_BG, NAVY, NAVY, 11)
-
-    rrect(slide, 7.02, 2.14, 2.60, 2.20, TEAL_BG, TEAL, 1.15, 0.08)
-    text(slide, 7.08, 2.18, 2.48, 0.22, "CCU", 13, True, TEAL, PP_ALIGN.CENTER)
-    chip(slide, 7.12, 2.44, 1.16, 0.46, "Slice\n4 KB", TEAL, WHITE, 10)
-    chip(slide, 8.36, 2.44, 1.16, 0.46, "Reduce\n8 路", TEAL, WHITE, 10)
-    chip(slide, 7.12, 2.98, 1.16, 0.46, "URMA\n大块", "5C6570", WHITE, 10)
-    chip(slide, 8.36, 2.98, 1.16, 0.46, "UB MEM\n新增", RED, WHITE, 10)
-    chip(slide, 7.12, 3.52, 2.40, 0.36, "Gather / 在途 / Fence", TEAL, WHITE, 11)
-    text(slide, 7.12, 3.92, 2.40, 0.32, "base + offsets[rank]", 11, False, INK, PP_ALIGN.CENTER)
-
-    box(slide, 7.02, 4.46, 2.60, 0.42, "Memory Decoder", TEAL_BG, TEAL, TEAL, 12)
-    box(slide, 7.02, 5.00, 2.60, 0.42, "UB Port", TEAL, WHITE, TEAL, 13)
-
-    # GM <-> CCU
-    arrow_right(slide, 6.38, 4.78, 0.42, 0.20, TEAL)
-    arrow_left(slide, 6.38, 5.06, 0.42, 0.20, TEAL)
-    text(slide, 6.28, 5.30, 0.62, 0.22, "GM 口", 10, True, TEAL, PP_ALIGN.CENTER)
-
-    text(slide, 0.46, 5.74, 5.86, 1.10, "AIC / AIV 继续走本地 GM 和 L2。\n远端行由 CCU 直接读写 GM。\nAIV1 UB 只留给 SwiGLU 和 RMSNorm。", 13, False, INK)
-    text(slide, 6.86, 5.74, 2.92, 1.10, "Load / Store / Atomic\n经 Decoder 出 UB Port。\nURMA 继续做大块搬运。", 13, False, INK)
-
-    # Remote
-    rrect(slide, 10.22, 1.24, 2.84, 5.80, WHITE, RED, 1.25, 0.05)
-    text(slide, 10.34, 1.32, 2.60, 0.24, "对端芯片", 13, True, RED)
-    box(slide, 10.40, 1.70, 2.48, 0.78, "对端 GM\ninput.acts / scale", RED_BG, RED, RED, 12)
-    box(slide, 10.40, 2.62, 2.48, 0.78, "对端 GM\ncombine_input", RED_BG, RED, RED, 12)
-    box(slide, 10.40, 3.54, 2.48, 0.78, "对端 GM\n元数据 / 标志", RED_BG, RED, RED, 12)
-    box(slide, 10.40, 4.46, 2.48, 0.78, "对端 UMMU\n地址翻译 / 权限", WHITE, RED, RED, 12)
-    text(slide, 10.34, 5.40, 2.60, 0.70, "UB Memory\n跨卡同步访存", 13, True, RED, PP_ALIGN.CENTER)
-    text(slide, 10.34, 6.20, 2.60, 0.64, "Dispatch 读对端 token\nCombine 写对端结果", 12, False, INK, PP_ALIGN.CENTER)
-
-    arrow_right(slide, 9.68, 5.10, 0.48, 0.22, TEAL)
-    text(slide, 9.62, 5.36, 0.60, 0.22, "UB", 11, True, TEAL, PP_ALIGN.CENTER)
-
-    text(slide, 0.28, 7.16, 12.7, 0.22, "白皮书：UB Memory 由 Core 或调度器发起。本图把发起方扩到 CCU。物理链路仍是 UB Port。", 11, False, MUTED)
+def lane(slide, y, tag, nodes, color, reverse=False):
+    text(slide, 0.42, y, 0.70, 0.42, tag, 12, True, color, anchor=MSO_ANCHOR.MIDDLE)
+    n = len(nodes)
+    left, right = 1.18, 12.85
+    gap = 0.28
+    box_w = (right - left - gap * (n - 1)) / n
+    x = left
+    seq = list(reversed(nodes)) if reverse else list(nodes)
+    for i, name in enumerate(seq):
+        label_box(slide, x, y, box_w, 0.42, name, WHITE, color, color, 12)
+        x += box_w
+        if i != n - 1:
+            if reverse:
+                arrow_left(slide, x + 0.03, y + 0.13, 0.22, 0.16, color)
+            else:
+                arrow_right(slide, x + 0.03, y + 0.13, 0.22, 0.16, color)
+            x += gap
 
 
-def path_row(slide, y, title, nodes, color, note):
-    text(slide, 0.28, y, 1.70, 0.70, title, 13, True, color, PP_ALIGN.LEFT, MSO_ANCHOR.MIDDLE)
-    x = 2.05
-    for i, (label, w) in enumerate(nodes):
-        box(slide, x, y, w, 0.70, label, WHITE, color, color, 12)
-        x += w
-        if i < len(nodes) - 1:
-            arrow_right(slide, x + 0.04, y + 0.24, 0.28, 0.20, color)
-            x += 0.38
-    text(slide, 2.05, y + 0.74, 10.9, 0.24, note, 11, False, MUTED)
-
-
-def build_path(slide):
-    header(
-        slide,
-        "MegaMoE 在该架构上的数据路径",
-        "Dispatch 拉 FP8，Combine 回推 BF16。测试 hidden=7168 时，一行 Dispatch 已超过 4 KB MemorySlice。",
+def slide_path(prs):
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    rect(slide, 0, 0, 13.333, 7.5, WHITE)
+    chrome(
+        slide, 2,
+        "Store 和 Load 都以本卡 HBM 为落点，",
+        "归约才进 MemorySlice",
+        "方案图    ·    请求与数据分开    ·    一行 token 按整行搬运",
     )
 
-    rrect(slide, 0.28, 0.84, 12.76, 1.28, TEAL_BG, "B7D9D6")
-    path_row(
-        slide,
-        0.96,
-        "Dispatch\n拉取",
-        [("对端 GM\nFP8 token", 2.10), ("CCU\nUB MEM Load", 2.20), ("本地 GM\nrouted.l1_acts", 2.30), ("AIC\nLinear1", 1.80)],
-        TEAL,
-        "CCU 按 metadata 间接寻址。写完环缓后发布块就绪，AIC 再读。",
-    )
+    rrect(slide, 0.28, 0.68, 12.76, 1.70, RED_BG, "E7B4B4", 1.0)
+    text(slide, 0.42, 0.74, 1.40, 0.24, "Store", 14, True, RED)
+    lane(slide, 1.06, "请求", ["CCU", "Decoder", "Port", "对端"], RED, False)
+    lane(slide, 1.58, "数据", ["本卡 HBM", "AI Die", "D2D", "Decoder", "Port", "UMMU", "对端 HBM"], RED, False)
 
-    rrect(slide, 0.28, 2.28, 12.76, 1.28, "F8F1E3", "E2D3B0")
-    path_row(
-        slide,
-        2.40,
-        "SwiGLU\n本地",
-        [("AIC FIX\nLinear1 结果", 2.10), ("AIV1 UB\n256 KB", 2.20), ("本地 GM\nrouted.l2_acts", 2.30), ("AIC\nLinear2", 1.80)],
-        GOLD,
-        "这条路径留在 AI Die。AIV1 只做计算和本地写回。",
-    )
+    rrect(slide, 0.28, 2.54, 12.76, 1.70, TEAL_BG, "B7D9D6", 1.0)
+    text(slide, 0.42, 2.60, 1.40, 0.24, "Load", 14, True, TEAL)
+    lane(slide, 2.92, "请求", ["CCU", "Decoder", "Port", "对端"], TEAL, False)
+    lane(slide, 3.44, "数据", ["本卡 HBM", "AI Die", "D2D", "Decoder", "Port", "UMMU", "对端 HBM"], TEAL, True)
 
-    rrect(slide, 0.28, 3.72, 12.76, 1.28, RED_BG, "E7B4B4")
-    path_row(
-        slide,
-        3.84,
-        "Combine\n回推",
-        [("本地 GM\nLinear2 输出", 2.10), ("CCU\nUB MEM Store", 2.20), ("对端 GM\ncombine_input", 2.30), ("对端\n完成前缀", 1.80)],
-        RED,
-        "BF16 行宽是 Dispatch 的 2 倍。载荷写完后再写标志。",
-    )
+    rrect(slide, 0.28, 4.40, 12.76, 1.62, "FFF8EE", "E2D3B0", 1.0)
+    text(slide, 0.42, 4.48, 1.40, 0.24, "归约", 14, True, GOLD)
+    nodes = ["本卡 HBM", "LocalCopy", "MS 4 KB", "Reduce", "本卡 HBM"]
+    n = len(nodes)
+    left, right = 1.18, 12.85
+    gap = 0.36
+    box_w = (right - left - gap * (n - 1)) / n
+    x = left
+    for i, name in enumerate(nodes):
+        label_box(slide, x, 4.92, box_w, 0.50, name, WHITE, GOLD, GOLD, 13)
+        x += box_w
+        if i != n - 1:
+            arrow_right(slide, x + 0.06, 5.07, 0.24, 0.18, GOLD)
+            x += gap
+    text(slide, 1.18, 5.52, 11.5, 0.32, "多路数据进入 MemorySlice，Reduce 后写回本卡 HBM。", 12, False, INK)
 
-    rrect(slide, 0.28, 5.16, 12.76, 1.28, NAVY_BG, "C5D0DE")
-    path_row(
+    judgment(
         slide,
-        5.28,
-        "Combine\n归约",
-        [("本地 GM\ncombine_input", 2.10), ("CCU\nReduce Unit", 2.20), ("本地 GM\n归约结果", 2.30), ("AIV1\nRMSNorm", 1.80)],
-        NAVY,
-        "测试 topk=6 加 1 个共享专家，落在 CCU 最多 8 路 ADD 内。RMSNorm 仍由 AIV1 做。",
+        "大块 token 行由 CCU 直接以本卡 HBM 为源或目的，向 Decoder 发请求。",
+        "归约路径：本卡 HBM 经 LocalCopy 进入 MemorySlice，Reduce 后再写回 HBM。",
     )
-
-    text(slide, 0.28, 6.60, 12.76, 0.46, "AIV0 仍把 FP4 权重展开进 L1B。元数据计算可留在 AIV0，对端写记录和计数可改由 CCU 的 Store / Atomic 发出。", 12, False, INK)
-    text(slide, 0.28, 7.14, 12.76, 0.22, "来源：昇腾 950 白皮书 4.6 节，CANN 9.2 通信引擎矩阵，DeepGEMM-Ascend mega_moe.hpp。", 11, False, MUTED)
 
 
 def build():
+    if not LOGO.exists():
+        raise SystemExit(f"missing Huawei logo: {LOGO}")
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
-    blank = prs.slide_layouts[6]
-    build_arch(prs.slides.add_slide(blank))
-    build_path(prs.slides.add_slide(blank))
+    slide_arch(prs)
+    slide_path(prs)
     prs.save(OUT)
     print(OUT)
 
